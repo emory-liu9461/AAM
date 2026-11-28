@@ -2489,6 +2489,9 @@ class AssetManagementView(QWidget):
         from .distributions_page import DistributionsPage
 
         self.dist_page = DistributionsPage(self)
+        from .pm_reports_page import ManagerReportsPage
+
+        self.pmr_page = ManagerReportsPage(self)
         pages = (self.dash_page, self.ops_page, self.cash_page, self.capex_page, self.folder_page, self.dist_page)
         self.tabs.currentChanged.connect(  # each property page shows the latest figures when it's opened
             lambda i: self.tabs.widget(i).fill() if self.tabs.widget(i) in pages else None)
@@ -2718,6 +2721,10 @@ class AssetManagementView(QWidget):
         self.cv_page = pages["Customers && Vendors"]
         after = next(i for i in range(self.ops_page.sub.count()) if self.ops_page.sub.tabText(i) == "Operating Costs")
         self.ops_page.sub.insertTab(after + 1, self.cv_page, "Customers && Vendors")
+        # the property manager's monthly reports, read into the books (see pm_reports.py)
+        self.ops_page.sub.addTab(self.pmr_page, "Manager Reports")
+        self.ops_page.sub.currentChanged.connect(
+            lambda *_: self.pmr_page.fill() if self.ops_page.sub.currentWidget() is self.pmr_page else None)
         self.ops_page.pick.currentIndexChanged.connect(lambda *_: self._cv_follow_ops())
         from .deals_tab import DealPipelinePage
 
@@ -2728,7 +2735,7 @@ class AssetManagementView(QWidget):
         self.tabs.currentChanged.connect(self._top_buttons)
         self.tabs.currentChanged.connect(lambda *_: self._update_attention())
         for combo in (self.dash_page.pick, self.ops_page.pick, self.cash_page.pick, self.capex_page.pick,
-                      self.fin_pick, self.folder_page.pick, self.dist_page.pick):
+                      self.fin_pick, self.folder_page.pick, self.dist_page.pick, self.pmr_page.pick):
             combo.currentIndexChanged.connect(lambda *_: self._update_attention())
         self.tabs.setCurrentIndex(0)
         self.tabs.blockSignals(False)
@@ -3639,7 +3646,8 @@ class AssetManagementView(QWidget):
         if i >= 0 and i != self.cv_pick.currentIndex():
             self.cv_pick.setCurrentIndex(i)
         for combo in (self.fin_pick, self.ops_page.pick, self.cash_page.pick, self.capex_page.pick,
-                      self.dash_page.pick, self.folder_page.pick, self.dist_page.pick, self.proj_pick):
+                      self.dash_page.pick, self.folder_page.pick, self.dist_page.pick, self.pmr_page.pick,
+                      self.proj_pick):
             i = combo.findData(self.co_pick.currentData())
             if i >= 0 and i != combo.currentIndex():
                 combo.setCurrentIndex(i)
@@ -3658,6 +3666,7 @@ class AssetManagementView(QWidget):
                 getattr(self, "capex_page", None): getattr(getattr(self, "capex_page", None), "pick", None),
                 getattr(self, "folder_page", None): getattr(getattr(self, "folder_page", None), "pick", None),
                 getattr(self, "dist_page", None): getattr(getattr(self, "dist_page", None), "pick", None),
+                getattr(self, "pmr_page", None): getattr(getattr(self, "pmr_page", None), "pick", None),
                 getattr(self, "financing_page", None): getattr(self, "fin_pick", None)}.get(w, self.co_pick)
         hid = pick.currentData() if pick is not None else None
         return next((x.holding for x in (self.summary.performances if self.summary else []) if x.holding.id == hid),
@@ -3769,7 +3778,7 @@ class AssetManagementView(QWidget):
         if perf:
             for combo in (self.co_pick, self.cv_pick, self.fin_pick, self.ops_page.pick, self.cash_page.pick,
                           self.capex_page.pick, self.dash_page.pick, self.folder_page.pick, self.dist_page.pick,
-                          self.proj_pick):
+                          self.pmr_page.pick, self.proj_pick):
                 i = combo.findData(perf.holding.id)
                 if i >= 0 and i != combo.currentIndex():
                     combo.setCurrentIndex(i)
@@ -3796,7 +3805,7 @@ class AssetManagementView(QWidget):
         self.fin_pick.blockSignals(False)
         self._fill_financing()
         for page in (self.dash_page, self.ops_page, self.cash_page, self.capex_page, self.folder_page,
-                     self.dist_page):
+                     self.dist_page, self.pmr_page):
             page.fill_pick(s.performances)
         self._fill_company_pick_overview(s)
 

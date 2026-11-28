@@ -1831,7 +1831,7 @@ def test_operations_and_capex_tabs(app, tmp_path, monkeypatch):
 
     assert [ops.sub.tabText(i) for i in range(ops.sub.count())] == [
         "Monthly Operating Statement", "Rent Roll", "Operating Costs", "Customers && Vendors", "Unit Mix",
-        "Unit Turnover", "Budget vs Actual"]
+        "Unit Turnover", "Budget vs Actual", "Manager Reports"]
     assert ops.costs.rowCount() == len(oc.CATEGORIES) + 1 and ops.costs.item(0, 0).text() == "Property tax"
     ops.costs.selectRow(1)
     cd = ot.CostDialog(v.pf, ops.perf().holding, ops._cost(), ops)
