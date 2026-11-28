@@ -1,0 +1,264 @@
+"""Personal Finance → Budget → Expenses: every expense line by line — from your statements, receipts and what you
+typed on the Budget — with its receipt (📎), and the receipts that haven't found their transaction yet."""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView,
+                               QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from .. import personal_finance as pfi
+from .. import personal_receipts as prc
+from .. import personal_statements as pst
+from ..money import fmt_money
+from .common import ALIGN_RIGHT, MUTED, error, info
+
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+          "November", "December"]
+COLS = ["Date", "Description", "Category", "Amount", "From", "Receipt"]
+NOT_SORTED = "— not sorted —"
+
+
+class ExpensesView(QWidget):
+    """``year()`` gives the year shown (the Budget's); ``on_change()`` is called when a category changes."""
+
+    def __init__(self, pf, year, parent=None, on_change=None):
+        super().__init__(parent)
+        self.pf, self.year, self.on_change = pf, year, on_change
+        lay = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("Month:"))
+        self.month = QComboBox()
+        self.month.addItem("All months", 0)
+        for i, m in enumerate(MONTHS, 1):
+            self.month.addItem(m, i)
+        self.month.setCurrentIndex(date.today().month)
+        bar.addWidget(self.month)
+        bar.addWidget(QLabel("Category:"))
+        self.category = QComboBox()
+        bar.addWidget(self.category)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search store or description …")
+        self.search.setClearButtonEnabled(True)
+        bar.addWidget(self.search, 1)
+        for w in (self.month, self.category):
+            w.currentIndexChanged.connect(lambda *_: self.fill())
+        self.search.textChanged.connect(lambda *_: self.fill())
+        for text, slot, tip in (("Read Statements && Receipts", self.read_now,
+                                 "Read new statements (Bank Accounts' folder) and receipts (the Receipts folder)"),
+                                ("Receipts Folder…", self.choose_folder, "Where you put your receipts (PDF or photos)"),
+                                ("Open Receipts Folder", self.open_folder, "")):
+            b = QPushButton(text)
+            if tip:
+                b.setToolTip(tip)
+            if text.startswith("Read"):
+                b.setObjectName("primary")
+            b.clicked.connect(lambda *_, s=slot: s())
+            bar.addWidget(b)
+        lay.addLayout(bar)
+        self.summary = QLabel()
+        lay.addWidget(self.summary)
+        self.table = QTableWidget(0, len(COLS))
+        self.table.setHorizontalHeaderLabels(COLS)
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.doubleClicked.connect(lambda i: self.open_receipt(i.row()))
+        self.table.setMinimumHeight(260)
+        lay.addWidget(self.table, 1)
+        box = QGroupBox("Receipts not matched yet — cash, or a card whose statement isn't in yet")
+        bl = QVBoxLayout(box)
+        rb = QHBoxLayout()
+        self.folder_label = QLabel()
+        self.folder_label.setObjectName("hint")
+        rb.addWidget(self.folder_label, 1)
+        for text, slot in (("Add as Expense", self.add_as_expense), ("Open", self.open_unmatched)):
+            b = QPushButton(text)
+            b.clicked.connect(lambda *_, s=slot: s())
+            rb.addWidget(b)
+        bl.addLayout(rb)
+        self.unmatched = QTableWidget(0, 4)
+        self.unmatched.setHorizontalHeaderLabels(["Date", "Store", "Total", "File"])
+        self.unmatched.verticalHeader().hide()
+        self.unmatched.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.unmatched.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.unmatched.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.unmatched.setMaximumHeight(160)
+        bl.addWidget(self.unmatched)
+        lay.addWidget(box)
+        self.rows: list[dict] = []
+        self.loose: list[prc.Receipt] = []
+        self._categories()
+        self.fill()
+
+    def _categories(self) -> None:
+        want = self.category.currentData()
+        self.category.blockSignals(True)
+        self.category.clear()
+        self.category.addItem("All expenses", None)
+        self.category.addItem(NOT_SORTED, "")
+        for ln in pfi.budget_lines(self.pf, self.year()):
+            if ln.group == pfi.EXPENSE:
+                self.category.addItem(ln.category, ln.category)
+        self.category.setCurrentIndex(max(0, self.category.findData(want)))
+        self.category.blockSignals(False)
+
+    # ---- the lines ----
+    def lines(self) -> list[dict]:
+        """Every expense in the year: statements and receipts (money out, not transfers), and what was typed on the
+        Budget (a line per category and month)."""
+        yr = self.year()
+        expense = {ln.category for ln in pfi.budget_lines(self.pf, yr) if ln.group == pfi.EXPENSE}
+        receipts = prc.by_transaction(self.pf)
+        out = []
+        for x in pst.transactions(self.pf, yr):
+            if x.amount >= 0 or x.category == pst.TRANSFER or (x.category and x.category not in expense):
+                continue
+            r = receipts.get(x.id)
+            out.append({"date": x.date, "desc": x.description, "category": x.category, "amount": -x.amount,
+                        "from": "Receipt" if x.source.startswith("receipt:") else x.source, "receipt": r,
+                        "tx": x.id})
+        for cat, months in pfi.actuals(self.pf, yr).items():
+            if cat not in expense:
+                continue
+            for m, v in months.items():
+                if v:
+                    out.append({"date": f"{yr}-{m:02d}", "desc": "Entered on the Budget", "category": cat,
+                                "amount": v, "from": "Typed", "receipt": None, "tx": None})
+        return sorted(out, key=lambda d: d["date"], reverse=True)
+
+    def fill(self) -> None:
+        self._categories()
+        m, cat, q = self.month.currentData(), self.category.currentData(), self.search.text().lower().strip()
+        rows = self.lines()
+        if m:
+            rows = [d for d in rows if int(d["date"][5:7]) == m]
+        if cat is not None:
+            rows = [d for d in rows if d["category"] == cat]
+        if q:
+            rows = [d for d in rows if q in d["desc"].lower() or (d["receipt"] and q in d["receipt"].store.lower())]
+        self.rows = rows
+        t = self.table
+        t.setRowCount(len(rows))
+        cats = [""] + pst.categories()
+        for r, d in enumerate(rows):
+            t.setItem(r, 0, QTableWidgetItem(d["date"]))
+            t.setItem(r, 1, QTableWidgetItem(d["desc"]))
+            if d["tx"] is not None:
+                box = QComboBox()
+                for c in cats:
+                    box.addItem(c or NOT_SORTED, c)
+                box.setCurrentIndex(max(0, box.findData(d["category"])))
+                box.activated.connect(lambda _i, tid=d["tx"], b=box: self.sort(tid, b.currentData()))
+                t.setCellWidget(r, 2, box)
+            else:
+                t.removeCellWidget(r, 2)
+                t.setItem(r, 2, QTableWidgetItem(d["category"]))
+            amt = QTableWidgetItem(fmt_money(d["amount"]))
+            amt.setTextAlignment(ALIGN_RIGHT)
+            t.setItem(r, 3, amt)
+            src = QTableWidgetItem(d["from"])
+            src.setForeground(MUTED)
+            t.setItem(r, 4, src)
+            rec = d["receipt"]
+            ri = QTableWidgetItem(f"📎 {rec.store or Path(rec.name).name}" if rec else "")
+            if rec:
+                ri.setToolTip(f"{rec.name} — double-click to open")
+            t.setItem(r, 5, ri)
+        t.resizeColumnToContents(0)
+        t.setColumnWidth(2, 220)
+        t.setColumnWidth(3, 120)
+        t.setColumnWidth(4, 160)
+        t.setColumnWidth(5, 200)
+        total = sum(d["amount"] for d in rows)
+        with_r = sum(1 for d in rows if d["receipt"])
+        period = MONTHS[m - 1] if m else "the year"
+        self.summary.setText(f"<b>{len(rows)} expense(s) in {period} {self.year()} · {fmt_money(total)}</b> · "
+                             f"{with_r} with a receipt")
+        base = prc.folder(self.pf)
+        self.folder_label.setText(f"Receipts folder: {base}" if base else
+                                  "Receipts folder: not chosen yet — Receipts Folder… (or set your personal folder)")
+        self.loose = prc.receipts(self.pf, unmatched_only=True)
+        u = self.unmatched
+        u.setRowCount(len(self.loose))
+        for r, x in enumerate(self.loose):
+            vals = [x.date or "—", x.store or "—", fmt_money(x.total) if x.total else "—", x.name]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if c == 2:
+                    it.setTextAlignment(ALIGN_RIGHT)
+                u.setItem(r, c, it)
+        u.resizeColumnsToContents()
+        u.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+
+    # ---- actions ----
+    def sort(self, tx_id: int, category: str) -> None:
+        pst.set_category(self.pf, tx_id, category)
+        self.fill()
+        if self.on_change:
+            self.on_change()
+
+    def read_now(self) -> tuple:
+        res = pst.scan(self.pf)
+        rec = prc.scan(self.pf)
+        late = prc.rematch(self.pf)
+        self.fill()
+        if self.on_change:
+            self.on_change()
+        bits = [f"{res.added} new transaction(s) from {res.files} statement(s)" if res.files else "No new statements",
+                f"{rec.read} receipt(s) read, {rec.matched + late} matched"]
+        errs = res.errors + rec.errors
+        if errs:
+            bits.append(f"{len(errs)} couldn't be read")
+        self.summary.setToolTip("\n".join(errs))
+        self.summary.setText(self.summary.text() + " · " + " · ".join(bits))
+        return res, rec
+
+    def choose_folder(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Your receipts folder", str(prc.folder(self.pf) or Path.home()))
+        if d:
+            prc.set_folder(self.pf, d)
+            self.read_now()
+
+    def open_folder(self) -> None:
+        base = prc.folder(self.pf)
+        if base is None:
+            info(self, "Receipts", "Choose your receipts folder first (Receipts Folder…).")
+            return
+        base.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(base)))
+
+    def open_receipt(self, row: int) -> None:
+        if 0 <= row < len(self.rows) and self.rows[row]["receipt"]:
+            p = prc.path_of(self.pf, self.rows[row]["receipt"])
+            if p:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+
+    def _loose_selected(self) -> prc.Receipt | None:
+        r = self.unmatched.currentRow()
+        return self.loose[r] if 0 <= r < len(self.loose) and self.unmatched.selectionModel().hasSelection() else None
+
+    def add_as_expense(self) -> int | None:
+        x = self._loose_selected()
+        if x is None:
+            return None
+        try:
+            tx = prc.add_as_expense(self.pf, x.id)
+        except ValueError as e:
+            error(self, "Couldn't add it", f"{e}. Open the receipt to check its date and total.")
+            return None
+        self.fill()
+        if self.on_change:
+            self.on_change()
+        return tx
+
+    def open_unmatched(self) -> None:
+        x = self._loose_selected()
+        p = prc.path_of(self.pf, x) if x else None
+        if p:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))

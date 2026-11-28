@@ -126,7 +126,19 @@ class BudgetTab(QWidget):
         self.scroll.setWidget(body)
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        lay.addWidget(self.scroll, 1)
+        # the budget, and every expense line by line (with receipts)
+        from PySide6.QtWidgets import QTabWidget
+
+        from .personal_expenses import ExpensesView
+
+        self.views = QTabWidget()
+        self.views.setDocumentMode(True)
+        self.views.addTab(self.scroll, "Budget")
+        self.expenses = ExpensesView(pf, self.year.value, on_change=self.fill)
+        self.views.addTab(self.expenses, "Expenses — line by line")
+        self.views.currentChanged.connect(lambda *_: self.expenses.fill() if self.views.currentWidget()
+                                          is self.expenses else None)
+        lay.addWidget(self.views, 1)
         hint = QLabel("Type the monthly budget and each month's actual in the table. Business income comes from "
                       "Income from Businesses (your distributions and what you took from your companies).")
         hint.setObjectName("hint")
@@ -234,6 +246,9 @@ class BudgetTab(QWidget):
                             [("Income", [b.total(pfi.INCOME, m) for m in ms]),
                              ("Spending", [b.total(pfi.EXPENSE, m) for m in ms]),
                              ("Saved", [b.net(m) for m in ms])], labels=[MONTHS[m - 1] for m in ms], keep_empty=True)
+        exp = getattr(self, "expenses", None)
+        if exp is not None and self.views.currentWidget() is exp:     # the year changed: the lines follow
+            exp.fill()
 
     def _edited(self, it: QTableWidgetItem) -> None:
         kind, r = self._rows[it.row()]
@@ -950,17 +965,24 @@ class StatementsTab(QWidget):
     def read_now(self):
         from .. import personal_statements as pst
 
+        from .. import personal_receipts as prc
+
         res = pst.scan(self.pf)
+        rec = prc.scan(self.pf)                 # receipts too: matched to these transactions
+        late = prc.rematch(self.pf)             # and ones waiting for their statement
         bits = [f"{res.added} new transaction(s) from {res.files} statement(s)" if res.files else
                 "No new statements"]
         if res.duplicates:
             bits.append(f"{res.duplicates} already read from another statement")
-        if res.errors:
-            bits.append(f"{len(res.errors)} couldn't be read: " + "; ".join(res.errors[:3]))
+        if rec.read or late:
+            bits.append(f"{rec.read} receipt(s) read, {rec.matched + late} matched to a transaction")
+        errors = res.errors + rec.errors
+        if errors:
+            bits.append(f"{len(errors)} couldn't be read: " + "; ".join(errors[:3]))
         self.result.setText(" · ".join(bits))
-        self.result.setToolTip("\n".join(res.errors))
+        self.result.setToolTip("\n".join(errors))
         self.fill()
-        if res.added and self.on_change:
+        if (res.added or rec.read or late) and self.on_change:
             self.on_change()
         return res
 
