@@ -155,7 +155,7 @@ class MainWindow(QMainWindow):
         self.mode_tabs = QTabBar()
         self.mode_tabs.setDrawBase(False)
         self.mode_tabs.setExpanding(False)
-        self.mode_tabs.addTab("Asset Management")
+        self.mode_tabs.addTab("Company Pages")
         self.mode_tabs.addTab("Accounting")
         self.mode_tabs.setTabToolTip(0, "This company in the portfolio: overview, customers & vendors, financing, "
                                         "projections… (Ctrl+Shift+M switches)")
@@ -997,7 +997,9 @@ class MainWindow(QMainWindow):
         for wdg in (self.company_label, self.switcher, self.company_role, self.type_btn):
             wdg.setVisible(show)
         # Accounting (a company's books) beside Asset Management only with a company's pages (or while in it)
-        self.mode_tabs.setTabVisible(1, show or getattr(self, "mode", "accounting") == "accounting")
+        # Company Pages / Accounting: only to switch between a company's pages and its books — not over the portfolio,
+        # the deal pipeline, personal finance or contacts
+        self.mode_tabs.setHidden(not (show or getattr(self, "mode", "accounting") == "accounting"))
 
     def set_mode(self, mode: str) -> None:
         if mode == "assets":

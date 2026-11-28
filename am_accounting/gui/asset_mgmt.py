@@ -2334,10 +2334,10 @@ class AssetManagementView(QWidget):
                 b.setObjectName("primary")
             b.clicked.connect(slot)
             bar.addWidget(b)
+        pbar.addSpacing(4)
         bar = outer_bar
-        bar.addWidget(self.portfolio_bar, 1)
-        # a company's own pages: a section of their own, at the right of the row
-        bar.addStretch(0)
+        # the top line: the portfolio's sections on the left, a company's own pages always at the right
+        bar.addStretch(1)
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.VLine)
         sep.setFrameShadow(QFrame.Shadow.Sunken)
@@ -2350,6 +2350,8 @@ class AssetManagementView(QWidget):
         bar.addSpacing(10)
         bar.addWidget(self.company_btn)
         lay.addLayout(bar)
+        # the second line: the Portfolio Summary's own controls (As of, Viewing, Pull in …) — only with it
+        lay.addWidget(self.portfolio_bar)
 
         # what needs attention for the company shown (rent roll, expenses, capex) — like Accounting's dashboard
         self.attention = QFrame()

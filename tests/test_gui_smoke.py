@@ -937,12 +937,12 @@ def test_asset_management_mode(app, tmp_path, monkeypatch):
     assert w.stack.currentWidget() is w.accounting_page
     w.set_mode("assets")
     v = w.asset_view
-    assert w.stack.currentWidget() is v and w.mode_tabs.tabText(w.mode_tabs.currentIndex()) == "Asset Management"
+    assert w.stack.currentWidget() is v and w.mode_tabs.tabText(w.mode_tabs.currentIndex()) == "Company Pages"
     # Accounting shows beside Asset Management only with a company's pages
     v.whole_portfolio()
-    assert not w.mode_tabs.isTabVisible(1) and v.viewing.currentIndex() == 0      # the entire portfolio
+    assert w.mode_tabs.isHidden() and v.viewing.currentIndex() == 0      # the entire portfolio: no tabs
     v.show_company_pages()
-    assert w.mode_tabs.isTabVisible(1)
+    assert not w.mode_tabs.isHidden() and w.mode_tabs.isTabVisible(1)
     v.whole_portfolio()
     auto = v.pf.holdings()                    # the operating company was pulled in automatically
     assert [(x.name, x.company_path) for x in auto] == [("Northwind OpCo Inc", str(op))]
@@ -1474,7 +1474,7 @@ def test_company_dropdown_with_asset_and_accounting_tabs(app, tmp_path):
     w = MainWindow(a, registry=reg)
     w.set_mode("accounting")
     tabs = [w.mode_tabs.tabText(i) for i in range(w.mode_tabs.count())]
-    assert tabs == ["Asset Management", "Accounting"] and w.mode_tabs.currentIndex() == 1
+    assert tabs == ["Company Pages", "Accounting"] and w.mode_tabs.currentIndex() == 1
     assert w.company_role.text() == "Operating company"
     w.mode_tabs.setCurrentIndex(0)                      # Asset Management for Alpha
     v = w.asset_view

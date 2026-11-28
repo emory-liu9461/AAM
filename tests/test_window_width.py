@@ -290,7 +290,7 @@ def test_company_box_only_with_company_pages(app, tmp_path):
     for show in (v.show_summary, v.show_deals, v.show_personal):
         show()
         assert not w.switcher.isVisible() and not w.company_label.isVisible() and not w.type_btn.isVisible()
-        assert w.mode_tabs.isVisible()                               # Asset Management / Accounting stay
+        assert not w.mode_tabs.isVisible()                           # Company Pages / Accounting: with a company only
     v.show_company_pages()
     assert w.switcher.isVisible()
     v.show_summary()
