@@ -47,3 +47,36 @@ def test_next_twelve_months_everything_together(app, tmp_path):
     r = labels.index("Cash at the end of the month")
     assert t.item(r, 1).text() == "$7,000.00" and t.horizontalHeaderItem(1).text() == "Dec 2026"
     pf.close()
+
+
+def test_deal_pipeline_deposits_and_cash_to_close(app, tmp_path):
+    from am_accounting import deal_costs as dc
+    from am_accounting import deals as dl
+
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    today = date(2026, 11, 15)
+    d = dl.Deal("Birch Lane", stage="Under Contract", equity_cents=500_000_00, closing_date="2027-02-27")
+    dl.save(pf, d)
+    dc.save(pf, d.id, dc.DealCost("Deposit", "deposit", 50_000_00, "2026-12-05"))
+    dc.save(pf, d.id, dc.DealCost("Appraisal", "cost", 5_000_00, "2026-11-20"))
+    paid = dc.DealCost("First deposit", "deposit", 25_000_00, "2026-10-01", how="bank")   # already paid
+    dc.save(pf, d.id, paid)
+    dl.save(pf, dl.Deal("Just Looking", stage="New", equity_cents=1_000_000_00, closing_date="2027-01-31"))
+    dl.save(pf, dl.Deal("No Date", stage="Due Diligence", equity_cents=200_000_00))
+    m = mcf.build(pf, performances=[], today=today)
+    rows = {x.name: x for x in m.deals}
+    assert "Just Looking" not in rows                               # a new deal isn't counted yet
+    b = rows["Birch Lane"]
+    assert b.by_month[0] == -(50_000_00 + 5_000_00)                  # Dec: the deposit (and the Nov appraisal, due now)
+    assert b.by_month[2] == -(500_000_00 - 80_000_00)                # Feb: cash to close, less what's paid / planned
+    assert sum(b.by_month) == -500_000_00 + 25_000_00                # the paid deposit isn't counted again
+    assert "no closing date" in rows["No Date"].note and not any(rows["No Date"].by_month)
+    assert m.net[0] == m.deal_total[0] + m.business_total[0] + m.personal_net[0]
+
+    from am_accounting.gui.master_cash_flow_page import MasterCashFlowPage
+
+    page = MasterCashFlowPage(pf)
+    page.fill()
+    labels = [page.table.item(r, 0).text().strip() for r in range(page.table.rowCount())]
+    assert "Birch Lane (Under Contract)" in labels and "Cash for deals" in labels
+    pf.close()

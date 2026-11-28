@@ -5,6 +5,9 @@ cash flow at our share, your personal income and spending, the two added up, and
   in − financing out), else the last twelve months (EBITDA − Non-Op. Ex − the capex requirement) ÷ 12; at our share.
 * **Personal**, each month: your budget for that month's year — income (without Business income) and spending.
 * **Distributions to you** move cash from the businesses to you: shown as a memo line, not counted twice.
+* **Deals in the pipeline** (Due Diligence and Under Contract): their deposits and pre-closing costs go out on their
+  dates (Deposits & Costs; ones already paid aren't counted again), and the cash to close — the equity the deal needs
+  (its Capital Stack, else its equity needed) less those deposits and costs — goes out in its closing month.
 * **Cash** starts from the businesses' cash (from their books, at our share) and your bank accounts.
 
 Worked out here from the portfolio and your budget; nothing is sent anywhere.
@@ -34,6 +37,18 @@ class Business:
 
 
 @dataclass
+class DealFlow:
+    name: str
+    stage: str
+    by_month: list[int] = field(default_factory=list)   # money out shown negative
+    note: str = ""
+
+    @property
+    def total(self) -> int:
+        return sum(self.by_month)
+
+
+@dataclass
 class MasterCashFlow:
     months: list[tuple[int, int]]          # (year, month), the next twelve
     businesses: list[Business]
@@ -42,6 +57,7 @@ class MasterCashFlow:
     distributions: list[int]               # memo: business income you budgeted (moves cash, not new money)
     cash_start_business: int = 0
     cash_start_personal: int = 0
+    deals: list[DealFlow] = field(default_factory=list)
 
     @property
     def labels(self) -> list[str]:
@@ -52,12 +68,16 @@ class MasterCashFlow:
         return [sum(b.by_month[i] for b in self.businesses) for i in range(len(self.months))]
 
     @property
+    def deal_total(self) -> list[int]:
+        return [sum(d.by_month[i] for d in self.deals) for i in range(len(self.months))]
+
+    @property
     def personal_net(self) -> list[int]:
         return [a - b for a, b in zip(self.personal_income, self.personal_spend)]
 
     @property
     def net(self) -> list[int]:
-        return [a + b for a, b in zip(self.business_total, self.personal_net)]
+        return [a + b + c for a, b, c in zip(self.business_total, self.personal_net, self.deal_total)]
 
     @property
     def cash_start(self) -> int:
@@ -119,4 +139,74 @@ def build(pf, performances: list[pfm.Performance] | None = None, today: date | N
         inc.append(sum(ln.budget for ln in lines if ln.group == pfi.INCOME and ln.category != pfi.BUSINESS))
         spend.append(sum(ln.budget for ln in lines if ln.group == pfi.EXPENSE))
         dist.append(sum(ln.budget for ln in lines if ln.category == pfi.BUSINESS))
-    return MasterCashFlow(months, businesses, inc, spend, dist, cash_biz, pc.cash_now(pf))
+    return MasterCashFlow(months, businesses, inc, spend, dist, cash_biz, pc.cash_now(pf), deal_flows(pf, months, today))
+
+
+DEAL_STAGES = ("Due Diligence", "Under Contract")
+
+
+def _slot(months: list[tuple[int, int]], when: str | None) -> int | None:
+    """Which of the months a date falls in: before the first → the first (due now); after the last → None."""
+    if not when:
+        return None
+    try:
+        d = date.fromisoformat(when[:10])
+    except ValueError:
+        return None
+    key = (d.year, d.month)
+    if key < months[0]:
+        return 0
+    return months.index(key) if key in months else None
+
+
+def deal_flows(pf, months: list[tuple[int, int]], today: date) -> list[DealFlow]:
+    """Each deal in due diligence or under contract: its deposits and costs on their dates and the cash to close in
+    its closing month (money out, negative)."""
+    from . import deal_costs as dc
+    from . import deals as dl
+
+    out = []
+    try:
+        pipeline = dl.deals(pf, list(DEAL_STAGES))
+    except Exception:  # noqa: BLE001
+        return out
+    for d in pipeline:
+        row = DealFlow(d.name, d.stage, [0] * len(months))
+        notes = []
+        try:
+            lines = dc.costs(pf, d.id)
+        except Exception:  # noqa: BLE001
+            lines = []
+        paid_before = 0
+        for c in lines:
+            if not c.amount_cents:
+                continue
+            if c.how:                                # already paid (in the payer's books): only reduces the cash to close
+                paid_before += c.amount_cents
+                continue
+            i = _slot(months, c.date or (d.firm_date if c.kind == "deposit" else None) or today.isoformat())
+            if i is not None:
+                row.by_month[i] -= c.amount_cents
+            paid_before += c.amount_cents
+        if not lines and d.deposit_cents:            # a deposit on the deal itself, no lines entered
+            i = _slot(months, d.firm_date or d.offer_date or today.isoformat())
+            if i is not None:
+                row.by_month[i] -= d.deposit_cents
+            paid_before += d.deposit_cents
+        equity = d.equity_cents
+        try:
+            if d.uw:
+                equity = dl.analyze(d, dl.underwriting(d)).equity
+        except Exception:  # noqa: BLE001
+            pass
+        to_close = max(equity - paid_before, 0)
+        i = _slot(months, d.closing_date)
+        if to_close and i is not None:
+            row.by_month[i] -= to_close
+            notes.append(f"cash to close {to_close / 100:,.0f} on {d.closing_date}")
+        elif to_close and not d.closing_date:
+            notes.append("no closing date yet — cash to close not placed")
+        row.note = "; ".join(notes)
+        if any(row.by_month) or row.note:
+            out.append(row)
+    return out

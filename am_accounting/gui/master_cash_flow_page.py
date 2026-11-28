@@ -47,8 +47,12 @@ class MasterCashFlowPage(QWidget):
         t.setHorizontalHeaderLabels(cols)
         rows: list[tuple] = [("head", "BUSINESSES (our share)")]
         rows += [("line", f"    {b.name}", b.by_month, b.basis) for b in d.businesses]
-        rows += [("total", "Cash flow from businesses", d.business_total, ""),
-                 ("head", "PERSONAL (your budget)"),
+        rows += [("total", "Cash flow from businesses", d.business_total, "")]
+        if d.deals:
+            rows += [("head", "DEAL PIPELINE (deposits and cash to close)")]
+            rows += [("deal", f"    {x.name} ({x.stage})", x.by_month, x.note) for x in d.deals]
+            rows += [("total", "Cash for deals", d.deal_total, "")]
+        rows += [("head", "PERSONAL (your budget)"),
                  ("line", "    Income (not from your businesses)", d.personal_income, ""),
                  ("line", "    Spending", [-x for x in d.personal_spend], ""),
                  ("total", "Personal cash flow", d.personal_net, ""),
@@ -67,7 +71,7 @@ class MasterCashFlowPage(QWidget):
             if kind in ("head", "memo"):
                 it.setForeground(MUTED)
             if len(row) > 3 and row[3]:
-                it.setToolTip(f"From its {row[3]}")
+                it.setToolTip(row[3] if kind == "deal" else f"From its {row[3]}")
             t.setItem(r, 0, it)
             if kind == "head":
                 continue
