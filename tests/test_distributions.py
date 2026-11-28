@@ -101,3 +101,67 @@ def test_opened_from_income_from_businesses(app, tmp_path):
     assert v.tabs.currentWidget() is v.dist_page and v.dist_page.pick.currentData() == h.id
     assert asked == [h.company_path]                     # the Company box at the top follows
     v.close()
+
+
+def test_suggested_distributions_keep_the_reserve(app, tmp_path):
+    pf, h = _setup(tmp_path)
+    today = date.today()
+    p = pfm.performance(pf, h, today)
+    ds.set_reserve(pf, h.id, ds.Reserve(20_000_00))                      # keep $20,000 in the bank
+    sug = ds.suggest(pf, p, today)
+    ends = ds.quarter_ends(today)
+    assert [s.date for s in sug] == [d.isoformat() for d in ends]        # one each quarter-end, the next year
+    assert all(s.amount % 100_00 == 0 and s.amount > 0 for s in sug)
+    assert all(s.cash_after >= 20_000_00 for s in sug)                   # never below the reserve
+    assert sug[0].amount >= 80_000_00                                    # the cash on hand above it, at first
+    assert sug[0].ours == sug[0].amount // 2                             # our 50%
+    # a big distribution already planned leaves less to suggest
+    ds.save_plan(pf, h.id, ds.Planned(ends[0].isoformat(), 70_000_00, "Planned"))
+    assert ds.suggest(pf, p, today)[0].amount <= sug[0].amount - 70_000_00
+    pf.close()
+
+
+def test_reserve_as_a_percent_of_costs_and_financing(app, tmp_path):
+    pf, h = _setup(tmp_path)
+    today = date.today()
+    pfm.save_loan(pf, h.id, pfm.Loan("First National", "Mortgage", 1_000_000_00, 1_000_000_00, 5.0,
+                                     payment_cents=6_000_00, payment_freq="Monthly"))
+    p = pfm.performance(pf, h, today)
+    ds.set_reserve(pf, h.id, ds.Reserve(pct=25))
+    pos = ds.position(pf, p, today)
+    assert pos.debt_service == 72_000_00                                 # 12 × $6,000
+    assert pos.reserve == round((pos.operating_costs + 72_000_00) * 0.25)
+    assert "25% of operating costs + financing payments" == pos.reserve_basis
+    assert ds.reserve(pf, h.id).pct == 25
+    pf.close()
+
+
+def test_suggest_from_the_page(app, tmp_path):
+    from am_accounting.gui.distributions_page import DistributionsPage
+
+    pf, h = _setup(tmp_path)
+
+    class View:
+        def __init__(self):
+            self.pf = pf
+            self.summary = pfm.summary(pf, date.today())
+            self.tabs = None
+
+    page = DistributionsPage(View())
+    page.fill_pick(page.view.summary.performances)
+    page.fill()
+    page.reserve_kind.setCurrentIndex(page.reserve_kind.findData("pct"))
+    page.reserve_pct.setValue(10)
+    page._save_reserve()
+    assert ds.reserve(pf, h.id).pct == 10 and page.reserve_pct.isVisibleTo(page)
+
+    def keep_first(dlg):
+        from PySide6.QtCore import Qt
+
+        for i in range(1, dlg.list.count()):
+            dlg.list.item(i).setCheckState(Qt.CheckState.Unchecked)
+        return True
+
+    assert page.suggest(run=keep_first) == 1
+    assert [x.plan.note for x in page.pos.rows] == ["Suggested"]
+    pf.close()
