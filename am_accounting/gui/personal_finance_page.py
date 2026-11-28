@@ -136,8 +136,12 @@ class BudgetTab(QWidget):
         self.views.addTab(self.scroll, "Budget")
         self.expenses = ExpensesView(pf, self.year.value, on_change=self.fill)
         self.views.addTab(self.expenses, "Expenses — line by line")
-        self.views.currentChanged.connect(lambda *_: self.expenses.fill() if self.views.currentWidget()
-                                          is self.expenses else None)
+        from .personal_expenses import ReviewView
+
+        self.review = ReviewView(pf, self.year.value, on_change=self.fill)
+        self.views.addTab(self.review, "To Review")
+        self.views.currentChanged.connect(lambda *_: self.views.currentWidget().fill() if self.views.currentWidget()
+                                          in (self.expenses, self.review) else None)
         lay.addWidget(self.views, 1)
         hint = QLabel("Type the monthly budget and each month's actual in the table. Business income comes from "
                       "Income from Businesses (your distributions and what you took from your companies).")
@@ -247,8 +251,13 @@ class BudgetTab(QWidget):
                              ("Spending", [b.total(pfi.EXPENSE, m) for m in ms]),
                              ("Saved", [b.net(m) for m in ms])], labels=[MONTHS[m - 1] for m in ms], keep_empty=True)
         exp = getattr(self, "expenses", None)
-        if exp is not None and self.views.currentWidget() is exp:     # the year changed: the lines follow
-            exp.fill()
+        if exp is not None and self.views.currentWidget() in (exp, self.review):   # the year changed: they follow
+            self.views.currentWidget().fill()
+        if getattr(self, "views", None) is not None:      # how many wait for you, on the tab
+            from .. import personal_statements as pst
+
+            n = pst.review_count(self.pf)
+            self.views.setTabText(2, f"To Review ({n})" if n else "To Review")
 
     def _edited(self, it: QTableWidgetItem) -> None:
         kind, r = self._rows[it.row()]
@@ -891,7 +900,7 @@ class StatementsTab(QWidget):
         lay.addLayout(fold)
         cards = QHBoxLayout()
         self.cards = {k: Card(t, small=True) for k, t in (("in", "Money in"), ("out", "Money out"),
-                                                           ("unsorted", "Not sorted yet"), ("files", "Statements read"))}
+                                                           ("unsorted", "To review"), ("files", "Statements read"))}
         for c in self.cards.values():
             cards.addWidget(c)
         lay.addLayout(cards)
@@ -900,7 +909,7 @@ class StatementsTab(QWidget):
         self.year = _year_box(self.fill)
         row.addWidget(self.year)
         self.show_which = QComboBox()
-        self.show_which.addItems(["All transactions", "Not sorted yet"])
+        self.show_which.addItems(["All transactions", "To review"])
         self.show_which.currentIndexChanged.connect(lambda *_: self.fill())
         row.addWidget(self.show_which)
         row.addStretch(1)
@@ -991,18 +1000,18 @@ class StatementsTab(QWidget):
 
         yr = self.year.value()
         unsorted = self.show_which.currentIndex() == 1
-        self.txs = pst.transactions(self.pf, yr, unsorted_only=unsorted)
+        self.txs = pst.transactions(self.pf, yr, to_review=unsorted)
         allyr = pst.transactions(self.pf, yr)
-        counted = [x for x in allyr if x.category not in ("", pst.TRANSFER)]
+        counted = [x for x in allyr if x.category not in ("", pst.TRANSFER) and x.approved]   # approved: actuals
         self.cards["in"].set(fmt_money(sum(x.amount for x in counted if x.amount > 0)), f"in {yr}, not transfers")
         self.cards["out"].set(fmt_money(-sum(x.amount for x in counted if x.amount < 0)), f"in {yr}, not transfers")
-        n_un = sum(1 for x in allyr if not x.category)
-        self.cards["unsorted"].set(str(n_un), "to sort below" if n_un else "all sorted",
+        n_un = sum(1 for x in allyr if not x.approved)
+        self.cards["unsorted"].set(str(n_un), "on Budget → To Review" if n_un else "all approved",
                                    NEGATIVE if n_un else POSITIVE)
         self.cards["files"].set(str(len(pst.files(self.pf))), "in the folder")
         t = self.table
         t.setRowCount(len(self.txs))
-        cats = [""] + pst.categories()
+        cats = [""] + pst.categories(self.pf, self.year.value())
         for r, x in enumerate(self.txs):
             t.setItem(r, 0, _cell(x.date))
             t.setItem(r, 1, _cell(x.description))

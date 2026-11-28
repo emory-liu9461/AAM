@@ -63,6 +63,12 @@ def test_read_and_sort(tmp_path):
     assert cats["MAPLE HOLDINGS E-TRANSFER"] == pst.TRANSFER                 # your own company: already counted
     assert cats["MYSTERY SHOP 77"] == "" and cats["INTERAC E-TRANSFER TO J SMITH"] == ""    # e-transfers: you sort
     assert cats["TRANSFER TO SAVINGS"] == pst.TRANSFER
+    why = {t.description: (t.cat_source, t.approved) for t in pst.transactions(pf, YEAR)}
+    assert why["LOBLAWS #1234 TORONTO"] == ("keyword", False)                # suggested: yours to approve
+    assert why["MAPLE HOLDINGS E-TRANSFER"] == ("company", True)
+    assert why["MYSTERY SHOP 77"] == ("", False)                              # not recognized
+    assert "Groceries" not in pst.monthly(pf, YEAR)                          # an actual only once approved
+    assert pst.approve(pf, [t.id for t in pst.transactions(pf, YEAR, to_review=True)]) == 5   # not the 2 unsorted
     pst.set_category(pf, next(t.id for t in pst.transactions(pf, YEAR) if "J SMITH" in t.description), "Other")
     (f / "TD Chequing" / "april.csv").write_text(CSV2)                      # overlaps March 12
     res = pst.scan(pf)
@@ -82,6 +88,7 @@ def test_read_and_sort(tmp_path):
 def test_into_the_budget(tmp_path):
     pf, f = _pf(tmp_path)
     pst.scan(pf)
+    pst.approve(pf, [t.id for t in pst.transactions(pf, YEAR, to_review=True)])
     pfi.set_actual(pf, YEAR, "Groceries", 3, 20_00)                          # cash you typed
     rows = {r.line.category: r for r in pfi.budget(pf, YEAR).rows}
     assert rows["Groceries"].months[3] == 202_40 and rows["Groceries"].statements == {3: 182_40}
@@ -99,7 +106,10 @@ def test_tab(app, tmp_path):
     page.budget.year.setValue(YEAR)
     page.tabs.setCurrentWidget(page.bank_scroll)                            # read when Bank Accounts opens
     assert page.bank_tab.widget(1) is st and page.tabs.tabText(1) == "Bank Accounts"
-    assert st.table.rowCount() == 8 and st.cards["unsorted"].value.text() == "2"
+    assert st.table.rowCount() == 8 and st.cards["unsorted"].value.text() == "7"      # all but your company
+    pst.approve(pf, [t.id for t in pst.transactions(pf, YEAR, to_review=True)])
+    st.fill()
+    assert st.cards["unsorted"].value.text() == "2"                          # the two not recognized
     st.sort(next(x.id for x in st.txs if "J SMITH" in x.description), "Other")
     r = next(i for i, x in enumerate(st.txs) if x.description == "MYSTERY SHOP 77")
     st.sort(st.txs[r].id, "Dining out")

@@ -136,8 +136,8 @@ def _attach(pf, tx_id: int, store: str) -> None:
     r = pf.conn.execute("SELECT category FROM personal_tx WHERE id=?", (tx_id,)).fetchone()
     if r is not None and not r[0] and store:
         cat = pst.guess(pf, store, -1)
-        if cat:
-            pst.set_category(pf, tx_id, cat, learn=False)
+        if cat:                              # a suggestion, still yours to approve
+            pst.suggest_for(pf, tx_id, cat, "receipt")
 
 
 def scan(pf, base: Path | None = None, *, reader=None) -> ReadResult:
@@ -227,11 +227,15 @@ def add_as_expense(pf, receipt_id: int, *, when: str | None = None, total: int |
     if total <= 0:
         raise ValueError("Enter the receipt's total")
     desc = r.store or Path(r.name).stem
-    cat = category if category is not None else (pst.guess(pf, desc, -total) or "")
+    if category is not None:                 # you chose it
+        cat, src = category, "manual"
+    else:
+        cat, src = pst.suggest(pf, desc, -total)
     with pf.conn:
-        tx = pf.conn.execute("INSERT INTO personal_tx(date, description, amount, category, source, dupkey) "
-                             "VALUES (?,?,?,?,?,?)", (when, desc, -total, cat, f"receipt:{r.name}",
-                                                      f"receipt|{r.id}")).lastrowid
+        tx = pf.conn.execute("INSERT INTO personal_tx(date, description, amount, category, source, dupkey, "
+                             "cat_source, approved) VALUES (?,?,?,?,?,?,?,?)",
+                             (when, desc, -total, cat, f"receipt:{r.name}", f"receipt|{r.id}", src,
+                              int(bool(cat) and src in pst.AUTO_APPROVED))).lastrowid
         pf.conn.execute("UPDATE personal_receipts SET tx_id=?, date=?, total=? WHERE id=?", (tx, when, total, r.id))
     return tx
 

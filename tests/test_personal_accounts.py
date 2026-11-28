@@ -177,8 +177,8 @@ def test_projected_vs_actual(app, tmp_path):
     pfi.set_actual(pf, 2026, "Groceries", 3, 100_00)
     pst.ready(pf)
     with pf.conn:                                                # a statement line this week
-        pf.conn.execute("INSERT INTO personal_tx(date, description, amount, category, source, dupkey) VALUES "
-                        "('2026-11-10', 'LOBLAWS', -8000, 'Groceries', 'x.csv', 'k')")
+        pf.conn.execute("INSERT INTO personal_tx(date, description, amount, category, source, dupkey, cat_source, "
+                        "approved) VALUES ('2026-11-10', 'LOBLAWS', -8000, 'Groceries', 'x.csv', 'k', 'manual', 1)")
     pers.record(pf, pers.Statement("Pat", date(2026, 11, 1), [], [pers.Entry("Cash and bank accounts", "", 9_000_00)],
                                    []))
     week, month, year = pfi.periods(pf, today)

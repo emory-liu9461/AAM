@@ -85,8 +85,26 @@ INCOME_RULES: list[tuple[str, tuple[str, ...]]] = [
 ]
 
 
+# where a transaction's category came from (as on the accounting side): your own sorting, a merchant you sorted
+# before, money with your own company, a built-in keyword, the store on its receipt
+SOURCES = {"manual": "You", "learned": "Like before", "company": "Your company", "keyword": "Suggested",
+           "receipt": "From its receipt", "": "Not recognized"}
+AUTO_APPROVED = {"manual", "learned", "company"}
+
+
 def ready(pf) -> None:
     pf.conn.executescript(SCHEMA)
+    cols = {r[1] for r in pf.conn.execute("PRAGMA table_info(personal_tx)")}
+    if "approved" not in cols:               # older files: every category so far was a guess — learned ones stand
+        with pf.conn:
+            pf.conn.execute("ALTER TABLE personal_tx ADD COLUMN cat_source TEXT NOT NULL DEFAULT ''")
+            pf.conn.execute("ALTER TABLE personal_tx ADD COLUMN approved INTEGER NOT NULL DEFAULT 0")
+            learned = _learned(pf)
+            for i, d, c in pf.conn.execute("SELECT id, description, category FROM personal_tx WHERE category != ''"
+                                           ).fetchall():
+                src = "learned" if learned.get(_key(d)) == c else ("company" if c == TRANSFER else "keyword")
+                pf.conn.execute("UPDATE personal_tx SET cat_source=?, approved=? WHERE id=?",
+                                (src, int(src in AUTO_APPROVED), i))
 
 
 # ---- the folder ----
@@ -105,9 +123,15 @@ def set_folder(pf, path: str | Path | None) -> None:
 
 # ---- sorting ----
 
-def categories() -> list[str]:
-    """What a transaction can be sorted into (Business income comes from the businesses, not statements)."""
-    return [c for c in pfi.INCOME_CATS if c != pfi.BUSINESS] + pfi.EXPENSE_CATS + [TRANSFER]
+def categories(pf=None, year: int | None = None) -> list[str]:
+    """What a transaction can be sorted into: your budget's items (Business income comes from the businesses, not
+    statements), and Transfer."""
+    if pf is None:
+        return [c for c in pfi.INCOME_CATS if c != pfi.BUSINESS] + pfi.EXPENSE_CATS + [TRANSFER]
+    lines = pfi.budget_lines(pf, year or date.today().year)
+    inc = [ln.category for ln in lines if ln.group == pfi.INCOME and ln.category != pfi.BUSINESS]
+    exp = [ln.category for ln in lines if ln.group == pfi.EXPENSE]
+    return list(dict.fromkeys(inc + exp + [TRANSFER]))
 
 
 def _learned(pf) -> dict[str, str]:
@@ -132,10 +156,31 @@ def _company_words(pf) -> list[str]:
 
 
 def guess(pf, description: str, amount: int, *, learned=None, companies=None) -> str:
+    return suggest(pf, description, amount, learned=learned, companies=companies)[0]
+
+
+def suggest(pf, description: str, amount: int, *, learned=None, companies=None) -> tuple[str, str]:
+    """(budget item, where it came from) — as the accounting side suggests: a merchant you sorted before
+    ("learned"), money with your own company ("company"), else the built-in keywords ("keyword"); ("", "") when
+    nothing is recognized."""
     learned = _learned(pf) if learned is None else learned
     k = _key(description)
     if k in learned:
-        return learned[k]
+        return learned[k], "learned"
+    cat = _keyword(pf, description, amount, companies)
+    if cat == TRANSFER and _is_company(pf, description, companies):
+        return cat, "company"
+    return cat, ("keyword" if cat else "")
+
+
+def _is_company(pf, description: str, companies=None) -> bool:
+    from . import intercompany as ic
+
+    norm = " " + ic.norm(description) + " "
+    return any(f" {w} " in norm for w in (companies if companies is not None else _company_words(pf)))
+
+
+def _keyword(pf, description: str, amount: int, companies=None) -> str:
     low = " " + description.lower() + " "
     from . import intercompany as ic
 
@@ -219,10 +264,11 @@ def scan(pf, base: Path | None = None) -> ImportResult:
                                    (dup, rel)).fetchone():
                     res.duplicates += 1
                     continue
-                pf.conn.execute("INSERT INTO personal_tx(date, description, amount, category, source, dupkey) "
-                                "VALUES (?,?,?,?,?,?)", (t.date.isoformat(), t.description, t.amount_cents,
-                                                         guess(pf, t.description, t.amount_cents, learned=learned,
-                                                               companies=comps), rel, dup))
+                cat, src = suggest(pf, t.description, t.amount_cents, learned=learned, companies=comps)
+                pf.conn.execute("INSERT INTO personal_tx(date, description, amount, category, source, dupkey, "
+                                "cat_source, approved) VALUES (?,?,?,?,?,?,?,?)",
+                                (t.date.isoformat(), t.description, t.amount_cents, cat, rel, dup, src,
+                                 int(src in AUTO_APPROVED)))
                 n += 1
             pf.conn.execute("INSERT OR REPLACE INTO personal_files(hash, name, imported, count) VALUES (?,?,?,?)",
                             (h, rel, date.today().isoformat(), n))
@@ -241,30 +287,69 @@ class Tx:
     amount: int
     category: str
     source: str
+    cat_source: str = ""
+    approved: bool = False
+
+    @property
+    def why(self) -> str:
+        return SOURCES.get(self.cat_source, self.cat_source)
 
 
-def transactions(pf, year: int | None = None, *, unsorted_only: bool = False) -> list[Tx]:
+def transactions(pf, year: int | None = None, *, unsorted_only: bool = False, to_review: bool = False) -> list[Tx]:
+    """The transactions (newest first); ``unsorted_only``: no category yet; ``to_review``: not approved yet (not
+    recognized, or only suggested)."""
     ready(pf)
-    sql, args = "SELECT id, date, description, amount, category, source FROM personal_tx WHERE 1=1", []
+    sql, args = ("SELECT id, date, description, amount, category, source, cat_source, approved FROM personal_tx "
+                 "WHERE 1=1", [])
     if year:
         sql += " AND date LIKE ?"
         args.append(f"{year}-%")
     if unsorted_only:
         sql += " AND category = ''"
+    if to_review:
+        sql += " AND approved = 0"
     sql += " ORDER BY date DESC, id DESC"
-    return [Tx(*r) for r in pf.conn.execute(sql, args)]
+    return [Tx(*r[:6], r[6], bool(r[7])) for r in pf.conn.execute(sql, args)]
+
+
+def review_count(pf, year: int | None = None) -> int:
+    ready(pf)
+    sql, args = "SELECT COUNT(*) FROM personal_tx WHERE approved = 0", []
+    if year:
+        sql += " AND date LIKE ?"
+        args.append(f"{year}-%")
+    return pf.conn.execute(sql, args).fetchone()[0]
+
+
+def approve(pf, tx_ids: list[int]) -> int:
+    """Approve the suggested categories (one not sorted yet can't be: choose its category). Returns how many."""
+    ready(pf)
+    with pf.conn:
+        n = 0
+        for i in tx_ids:
+            n += pf.conn.execute("UPDATE personal_tx SET approved=1 WHERE id=? AND category != ''", (i,)).rowcount
+    return n
+
+
+def suggest_for(pf, tx_id: int, category: str, source: str) -> None:
+    """A suggestion (e.g. from its receipt) for a transaction not sorted yet — still yours to approve."""
+    ready(pf)
+    with pf.conn:
+        pf.conn.execute("UPDATE personal_tx SET category=?, cat_source=?, approved=0 WHERE id=? AND category = ''",
+                        (category, source, tx_id))
 
 
 def set_category(pf, tx_id: int, category: str, *, learn: bool = True) -> int:
-    """Sort one transaction; with ``learn``, every unsorted one from the same merchant follows, and new ones will.
-    Returns how many changed."""
+    """Sort one transaction yourself (approved); with ``learn``, every one from the same merchant not approved yet
+    follows (approved too: you've decided that merchant), and new ones will. Returns how many changed."""
     ready(pf)
     r = pf.conn.execute("SELECT description FROM personal_tx WHERE id=?", (tx_id,)).fetchone()
     if r is None:
         return 0
     n = 0
     with pf.conn:
-        pf.conn.execute("UPDATE personal_tx SET category=? WHERE id=?", (category, tx_id))
+        pf.conn.execute("UPDATE personal_tx SET category=?, cat_source=?, approved=? WHERE id=?",
+                        (category, "manual" if category else "", int(bool(category)), tx_id))
         n += 1
         if learn:
             k = _key(r[0])
@@ -275,22 +360,23 @@ def set_category(pf, tx_id: int, category: str, *, learn: bool = True) -> int:
                 rules.pop(k, None)
             pers._set(pf, "personal_rules", json.dumps(rules))
             if category:
-                for i, d in pf.conn.execute("SELECT id, description FROM personal_tx WHERE category='' AND id != ?",
+                for i, d in pf.conn.execute("SELECT id, description FROM personal_tx WHERE approved=0 AND id != ?",
                                             (tx_id,)).fetchall():
                     if _key(d) == k:
-                        pf.conn.execute("UPDATE personal_tx SET category=? WHERE id=?", (category, i))
+                        pf.conn.execute("UPDATE personal_tx SET category=?, cat_source='learned', approved=1 "
+                                        "WHERE id=?", (category, i))
                         n += 1
     return n
 
 
 def monthly(pf, year: int) -> dict[str, dict[int, int]]:
-    """{category: {month: cents}} from the statements: money out for an expense category, money in for income
-    (transfers and unsorted ones left out)."""
+    """{category: {month: cents}} from the statements: money out for an expense category, money in for income —
+    approved ones only (they move to the actuals once approved; transfers and unsorted ones left out)."""
     ready(pf)
     income = set(pfi.INCOME_CATS)
     out: dict[str, dict[int, int]] = {}
     for d, amt, cat in pf.conn.execute("SELECT date, amount, category FROM personal_tx WHERE date LIKE ? AND "
-                                       "category NOT IN ('', ?)", (f"{year}-%", TRANSFER)):
+                                       "category NOT IN ('', ?) AND approved = 1", (f"{year}-%", TRANSFER)):
         v = amt if cat in income else -amt
         m = int(d[5:7])
         out.setdefault(cat, {})[m] = out.setdefault(cat, {}).get(m, 0) + v

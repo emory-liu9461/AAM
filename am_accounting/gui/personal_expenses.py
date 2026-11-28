@@ -15,12 +15,22 @@ from .. import personal_finance as pfi
 from .. import personal_receipts as prc
 from .. import personal_statements as pst
 from ..money import fmt_money
-from .common import ALIGN_RIGHT, MUTED, error, info
+from .common import ALIGN_RIGHT, MUTED, NEGATIVE, error, info
 
 MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December"]
 COLS = ["Date", "Description", "Category", "Amount", "From", "Receipt"]
 NOT_SORTED = "— not sorted —"
+
+
+def _clear(t: QTableWidget) -> None:
+    """Empty a table, its dropdowns too (hidden at once — they're only deleted later)."""
+    for r in range(t.rowCount()):
+        for c in range(t.columnCount()):
+            w = t.cellWidget(r, c)
+            if w is not None:
+                w.hide()
+    t.setRowCount(0)
 
 
 class ExpensesView(QWidget):
@@ -117,6 +127,8 @@ class ExpensesView(QWidget):
         receipts = prc.by_transaction(self.pf)
         out = []
         for x in pst.transactions(self.pf, yr):
+            if not x.approved:               # waiting on To Review: an actual once approved
+                continue
             if x.amount >= 0 or x.category == pst.TRANSFER or (x.category and x.category not in expense):
                 continue
             r = receipts.get(x.id)
@@ -144,8 +156,9 @@ class ExpensesView(QWidget):
             rows = [d for d in rows if q in d["desc"].lower() or (d["receipt"] and q in d["receipt"].store.lower())]
         self.rows = rows
         t = self.table
+        _clear(t)
         t.setRowCount(len(rows))
-        cats = [""] + pst.categories()
+        cats = [""] + pst.categories(self.pf, self.year())
         for r, d in enumerate(rows):
             t.setItem(r, 0, QTableWidgetItem(d["date"]))
             t.setItem(r, 1, QTableWidgetItem(d["desc"]))
@@ -178,8 +191,11 @@ class ExpensesView(QWidget):
         total = sum(d["amount"] for d in rows)
         with_r = sum(1 for d in rows if d["receipt"])
         period = MONTHS[m - 1] if m else "the year"
+        waiting = pst.review_count(self.pf, self.year())
         self.summary.setText(f"<b>{len(rows)} expense(s) in {period} {self.year()} · {fmt_money(total)}</b> · "
-                             f"{with_r} with a receipt")
+                             f"{with_r} with a receipt"
+                             + (f" · <span style='color:#b3261e'>{waiting} waiting on To Review</span> (counted once "
+                                "approved)" if waiting else ""))
         base = prc.folder(self.pf)
         self.folder_label.setText(f"Receipts folder: {base}" if base else
                                   "Receipts folder: not chosen yet — Receipts Folder… (or set your personal folder)")
@@ -262,3 +278,120 @@ class ExpensesView(QWidget):
         p = prc.path_of(self.pf, x) if x else None
         if p:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+
+
+REVIEW_COLS = ["Date", "Description", "Amount", "Category", "Why", "Receipt"]
+
+
+class ReviewView(QWidget):
+    """Everything read from statements and receipts that isn't approved yet: the ones not recognized (choose their
+    budget item) and the ones only suggested (check and approve) — as the accounting side's To Categorize."""
+
+    def __init__(self, pf, year, parent=None, on_change=None):
+        super().__init__(parent)
+        self.pf, self.year, self.on_change = pf, year, on_change
+        lay = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        self.which = QComboBox()
+        self.which.addItem("Everything to review", "all")
+        self.which.addItem("Not recognized — choose a budget item", "unsorted")
+        self.which.addItem("Suggested — check and approve", "suggested")
+        self.which.currentIndexChanged.connect(lambda *_: self.fill())
+        bar.addWidget(self.which)
+        self.all_years = QComboBox()
+        self.all_years.addItem("This year", False)
+        self.all_years.addItem("All years", True)
+        self.all_years.currentIndexChanged.connect(lambda *_: self.fill())
+        bar.addWidget(self.all_years)
+        bar.addStretch(1)
+        for text, slot, tip in (("Approve Selected", self.approve_selected,
+                                 "Approve the suggested budget items of the lines selected"),
+                                ("Approve All Suggested", self.approve_all,
+                                 "Approve every suggested line shown (the ones not recognized stay for you to choose)")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            if text == "Approve Selected":
+                b.setObjectName("primary")
+            b.clicked.connect(lambda *_, s=slot: s())
+            bar.addWidget(b)
+        lay.addLayout(bar)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        lay.addWidget(self.summary)
+        self.table = QTableWidget(0, len(REVIEW_COLS))
+        self.table.setHorizontalHeaderLabels(REVIEW_COLS)
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(self.table, 1)
+        hint = QLabel("Choosing a budget item approves the line — and every other line from the same store follows, "
+                      "now and next time. A line moves to the Budget's actuals (and Expenses — line by line) once it's "
+                      "approved; until then it waits here.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        self.txs: list[pst.Tx] = []
+        self.fill()
+
+    def fill(self) -> None:
+        which = self.which.currentData()
+        year = None if self.all_years.currentData() else self.year()
+        txs = pst.transactions(self.pf, year, to_review=True)
+        if which == "unsorted":
+            txs = [x for x in txs if not x.category]
+        elif which == "suggested":
+            txs = [x for x in txs if x.category]
+        self.txs = txs
+        receipts = prc.by_transaction(self.pf)
+        cats = [""] + pst.categories(self.pf, self.year())
+        t = self.table
+        _clear(t)
+        t.setRowCount(len(txs))
+        for r, x in enumerate(txs):
+            t.setItem(r, 0, QTableWidgetItem(x.date))
+            t.setItem(r, 1, QTableWidgetItem(x.description))
+            amt = QTableWidgetItem(fmt_money(x.amount))
+            amt.setTextAlignment(ALIGN_RIGHT)
+            t.setItem(r, 2, amt)
+            box = QComboBox()
+            for c in list(dict.fromkeys(cats + ([x.category] if x.category else []))):
+                box.addItem(c or "— choose a budget item —", c)
+            box.setCurrentIndex(max(0, box.findData(x.category)))
+            box.activated.connect(lambda _i, tid=x.id, b=box: self.choose(tid, b.currentData()))
+            t.setCellWidget(r, 3, box)
+            why = QTableWidgetItem(x.why if x.category else "Not recognized")
+            why.setForeground(MUTED if x.category else NEGATIVE)
+            t.setItem(r, 4, why)
+            rec = receipts.get(x.id)
+            t.setItem(r, 5, QTableWidgetItem(f"📎 {rec.store or Path(rec.name).name}" if rec else ""))
+        t.resizeColumnToContents(0)
+        t.setColumnWidth(2, 110)
+        t.setColumnWidth(3, 240)
+        t.setColumnWidth(4, 130)
+        t.setColumnWidth(5, 160)
+        n_un = sum(1 for x in txs if not x.category)
+        self.summary.setText(f"<b>{len(txs)} to review</b> — {n_un} not recognized (choose a budget item), "
+                             f"{len(txs) - n_un} suggested (check and approve)" if txs else
+                             "<b>Nothing to review</b> — every line is categorized and approved.")
+
+    def _changed(self) -> None:
+        self.fill()
+        if self.on_change:
+            self.on_change()
+
+    def choose(self, tx_id: int, category: str) -> None:
+        pst.set_category(self.pf, tx_id, category)
+        self._changed()
+
+    def approve_selected(self) -> int:
+        rows = {i.row() for i in self.table.selectionModel().selectedRows()}
+        n = pst.approve(self.pf, [self.txs[r].id for r in rows if 0 <= r < len(self.txs)])
+        self._changed()
+        return n
+
+    def approve_all(self) -> int:
+        n = pst.approve(self.pf, [x.id for x in self.txs if x.category])
+        self._changed()
+        return n

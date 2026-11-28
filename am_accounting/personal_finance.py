@@ -358,7 +358,8 @@ def periods(pf, today: date | None = None) -> list[Period]:
     # the week: from your statements (typed actuals are by month) and what you entered from your businesses
     income_cats = set(INCOME_CATS)
     for t in pst.transactions(pf, today.year):
-        if week_start.isoformat() <= t.date <= today.isoformat() and t.category not in ("", pst.TRANSFER):
+        if week_start.isoformat() <= t.date <= today.isoformat() and t.category not in ("", pst.TRANSFER) \
+                and t.approved:                  # approved: an actual
             if t.category in income_cats:
                 out[0].income += t.amount
             else:

@@ -15,12 +15,15 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
-def _tx(pf, d, desc, amount, cat=""):
+def _tx(pf, d, desc, amount, cat="", approved=None):
+    """A statement line; one given a category is taken as approved unless said otherwise."""
     pst.ready(pf)
+    approved = bool(cat) if approved is None else approved
     with pf.conn:
-        return pf.conn.execute("INSERT INTO personal_tx(date, description, amount, category, source, dupkey) "
-                               "VALUES (?,?,?,?,?,?)", (d, desc, amount, cat, "visa.csv", f"{d}|{amount}|{desc}")
-                               ).lastrowid
+        return pf.conn.execute("INSERT INTO personal_tx(date, description, amount, category, source, dupkey, "
+                               "cat_source, approved) VALUES (?,?,?,?,?,?,?,?)",
+                               (d, desc, amount, cat, "visa.csv", f"{d}|{amount}|{desc}",
+                                "manual" if cat else "", int(approved))).lastrowid
 
 
 def _reader(infos):
@@ -44,11 +47,14 @@ def test_receipts_match_sort_and_cash(tmp_path):
     res = prc.scan(pf, reader=_reader(infos))
     assert res.read == 3 and res.matched == 1 and res.unmatched == 2
     assert prc.by_transaction(pf)[grocery].store == "Loblaws"            # the one sharing the store's name
-    assert pf.conn.execute("SELECT category FROM personal_tx WHERE id=?", (grocery,)).fetchone()[0] == "Groceries"
+    row = pf.conn.execute("SELECT category, cat_source, approved FROM personal_tx WHERE id=?", (grocery,)).fetchone()
+    assert tuple(row) == ("Groceries", "receipt", 0)                     # suggested from the receipt: to approve
     assert prc.scan(pf, reader=_reader(infos)).read == 0                  # each file read once
     cash = next(r for r in prc.receipts(pf, unmatched_only=True) if r.store == "Farmers Market")
     prc.add_as_expense(pf, cash.id, category="Groceries")                  # paid cash: an expense by itself
-    assert pfi.budget(pf, 2026).rows and pst.monthly(pf, 2026)["Groceries"][5] == 84_50 + 40_00
+    assert pst.monthly(pf, 2026)["Groceries"][5] == 40_00                  # the cash one (you chose it)
+    pst.approve(pf, [grocery])                                            # approved: now an actual too
+    assert pst.monthly(pf, 2026)["Groceries"][5] == 84_50 + 40_00
     # the card statement with the hardware store comes in later: matched then
     card = _tx(pf, "2026-05-21", "HOME DEPOT 7001", -120_00)
     assert prc.rematch(pf) == 1 and prc.by_transaction(pf)[card].store == "Home Depot"
@@ -68,16 +74,36 @@ def test_expenses_line_by_line(app, tmp_path):
     view = ExpensesView(pf, lambda: 2026)
     view.month.setCurrentIndex(0)                                         # all months
     descs = [d["desc"] for d in view.rows]
-    assert descs == ["MYSTERY CO", "LOBLAWS", "Entered on the Budget"]       # a typed month after its days
+    assert descs == ["LOBLAWS", "Entered on the Budget"]      # MYSTERY CO isn't approved: it waits on To Review
     view.month.setCurrentIndex(5)                                         # May
     assert sum(d["amount"] for d in view.rows) == 84_50 + 60_00
     view.category.setCurrentIndex(view.category.findData("Groceries"))
     assert [d["tx"] for d in view.rows] == [g]
+    from am_accounting.gui.personal_expenses import ReviewView
+
+    review = ReviewView(pf, lambda: 2026)
+    assert [x.description for x in review.txs] == ["MYSTERY CO"] and "1 not recognized" in review.summary.text()
+    review.choose(review.txs[0].id, "Dining out")                          # chosen: approved, an actual
+    assert review.txs == [] and "Nothing to review" in review.summary.text()
     view.month.setCurrentIndex(0)
-    view.category.setCurrentIndex(view.category.findData(""))            # not sorted
-    assert [d["desc"] for d in view.rows] == ["MYSTERY CO"]
-    view.sort(view.rows[0]["tx"], "Dining out")
-    assert view.rows == []
+    view.category.setCurrentIndex(0)
+    assert [d["desc"] for d in view.rows] == ["MYSTERY CO", "LOBLAWS", "Entered on the Budget"]
+    pf.close()
+
+
+def test_approve_suggested(app, tmp_path):
+    from am_accounting.gui.personal_expenses import ReviewView
+
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    a = _tx(pf, "2026-05-03", "LOBLAWS", -84_50, "Groceries", approved=False)
+    _tx(pf, "2026-05-04", "SHELL", -50_00, "Transportation", approved=False)
+    _tx(pf, "2026-05-05", "WHO KNOWS", -9_00)
+    review = ReviewView(pf, lambda: 2026)
+    assert len(review.txs) == 3
+    review.table.selectRow(next(i for i, x in enumerate(review.txs) if x.id == a))
+    assert review.approve_selected() == 1
+    assert review.approve_all() == 1 and [x.description for x in review.txs] == ["WHO KNOWS"]   # yours to choose
+    assert pst.monthly(pf, 2026) == {"Groceries": {5: 84_50}, "Transportation": {5: 50_00}}
     pf.close()
 
 
@@ -86,5 +112,9 @@ def test_budget_tab_has_expenses_page(app, tmp_path):
 
     pf = pfm.Portfolio(tmp_path / "p.ampf")
     tab = BudgetTab(pf)
-    assert [tab.views.tabText(i) for i in range(tab.views.count())] == ["Budget", "Expenses — line by line"]
+    assert [tab.views.tabText(i) for i in range(tab.views.count())] == ["Budget", "Expenses — line by line",
+                                                                        "To Review"]
+    _tx(pf, "2026-05-05", "WHO KNOWS", -9_00)
+    tab.fill()
+    assert tab.views.tabText(2) == "To Review (1)"
     pf.close()
