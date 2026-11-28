@@ -23,9 +23,9 @@ WHY = {"learned": "Like last time", "keyword": "Suggested", "": "Not recognized"
 class ReviewDialog(QDialog):
     """The report's lines with their suggested type and account — check, change, approve."""
 
-    def __init__(self, books: Books, rep: pmr.Report, parent=None):
+    def __init__(self, books: Books, rep: pmr.Report, parent=None, path: str | Path | None = None):
         super().__init__(parent)
-        self.books, self.rep = books, rep
+        self.books, self.rep, self.path = books, rep, path
         self.setWindowTitle(f"Property manager report — {rep.name}")
         self.resize(1000, 640)
         lay = QVBoxLayout(self)
@@ -164,7 +164,7 @@ class ReviewDialog(QDialog):
             error(self, "Choose the accounts", "These lines need an account:\n" + "\n".join(missing[:8]))
             return False
         try:
-            self.result_info = pmr.post(self.books, r)
+            self.result_info = pmr.post(self.books, r, self.path)
         except ValueError as e:
             error(self, "Couldn't post it", str(e))
             return False
@@ -182,12 +182,13 @@ class ManagerReportsPage(_CompanyPage):
         super().__init__(view)
         lay = QVBoxLayout(self)
         bar = QHBoxLayout()
-        intro = QLabel("Your property manager's monthly report (rents, expenses and the distribution to you) — read, "
-                       "check the suggested lines, and post them to this company's books.")
-        intro.setWordWrap(True)
-        bar.addWidget(intro, 1)
-        for text, slot, tip in (("Read a Report…", self.read_report, "Pick the report (PDF, Excel or CSV)"),
-                                ("Undo Selected", self.undo_selected, "Take a posted report back out of the books")):
+        self.folder_label = QLabel()
+        self.folder_label.setWordWrap(True)
+        bar.addWidget(self.folder_label, 1)
+        for text, slot, tip in (("Read a Report…", self.read_report,
+                                 "Pick a report from anywhere (PDF, Excel or CSV) — it's copied into the folder"),
+                                ("Open Folder", self.open_folder, "Drop the month's reports here"),
+                                ("Choose Folder…", self.choose_folder, "Use another folder for this company's reports")):
             b = QPushButton(text)
             b.setToolTip(tip)
             if text.startswith("Read"):
@@ -195,18 +196,43 @@ class ManagerReportsPage(_CompanyPage):
             b.clicked.connect(lambda *_, s=slot: s())
             bar.addWidget(b)
         lay.addLayout(bar)
+        from PySide6.QtWidgets import QGroupBox
+
+        pbox = QGroupBox("To review — reports in the folder, not posted yet (double-click one)")
+        pl = QVBoxLayout(pbox)
+        self.pending = QTableWidget(0, 2)
+        self.pending.setHorizontalHeaderLabels(["Report", "Dropped in"])
+        self.pending.verticalHeader().hide()
+        self.pending.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.pending.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.pending.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.pending.setMaximumHeight(170)
+        self.pending.doubleClicked.connect(lambda i: self.review_pending(i.row()))
+        pl.addWidget(self.pending)
+        lay.addWidget(pbox)
+        box = QGroupBox("Posted — filed in Posted/<year>/<year-month>")
+        bl = QVBoxLayout(box)
+        ub = QHBoxLayout()
+        ub.addStretch(1)
+        undo = QPushButton("Undo Selected")
+        undo.setToolTip("Take a posted report back out of the books (its file goes back to To review)")
+        undo.clicked.connect(lambda *_: self.undo_selected())
+        ub.addWidget(undo)
+        bl.addLayout(ub)
         self.table = QTableWidget(0, len(REPORT_COLS))
         self.table.setHorizontalHeaderLabels(REPORT_COLS)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        lay.addWidget(self.table, 1)
+        bl.addWidget(self.table)
+        lay.addWidget(box, 1)
         self.note = QLabel()
         self.note.setObjectName("hint")
         self.note.setWordWrap(True)
         lay.addWidget(self.note)
         self.rows: list[dict] = []
+        self.waiting: list[Path] = []
 
     def shown(self) -> bool:
         sub = getattr(self.view, "ops_page", None)
@@ -229,8 +255,26 @@ class ManagerReportsPage(_CompanyPage):
         try:
             self.rows = pmr.posted(books)
             names = {t.id: t for t in books.transactions()} if any(r["tx_id"] for r in self.rows) else {}
+            base = pmr.folder(books)
+            self.waiting = pmr.pending(books)
         finally:
             books.close()
+        self.folder_label.setText(
+            f"Drop your property manager's monthly reports in <b>{base}</b> — they're read when you open this tab, "
+            "like invoices in the Invoice Dump." if base else
+            "Set up the company's folder (File → Company Folder & Auto-Save…) or Choose Folder… — then drop your "
+            "property manager's monthly reports there.")
+        from datetime import datetime
+
+        u = self.pending
+        u.setRowCount(len(self.waiting))
+        for i, p in enumerate(self.waiting):
+            u.setItem(i, 0, QTableWidgetItem(p.name))
+            try:
+                when = datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d")
+            except OSError:
+                when = ""
+            u.setItem(i, 1, QTableWidgetItem(when))
         t = self.table
         t.setRowCount(len(self.rows))
         for i, r in enumerate(self.rows):
@@ -250,6 +294,41 @@ class ManagerReportsPage(_CompanyPage):
         self.note.setText(f"Posted reports land in this company's books on the period's end date; the manager's "
                           f"deposit is matched in the bank feed and put to “{pmr.CLEARING}”.")
 
+    def review_pending(self, row: int, *, run=None) -> dict | None:
+        if 0 <= row < len(self.waiting):
+            return self.read_report(str(self.waiting[row]), run=run)
+        return None
+
+    def open_folder(self) -> None:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        books = self._books()
+        if books is None:
+            return
+        try:
+            base = pmr.folder(books)
+        finally:
+            books.close()
+        if base is None:
+            info(self, "Manager Reports", "Choose the folder first (Choose Folder…).")
+            return
+        base.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(base)))
+
+    def choose_folder(self) -> None:
+        books = self._books()
+        if books is None:
+            return
+        try:
+            d = QFileDialog.getExistingDirectory(self, "The folder for this company's manager reports",
+                                                 str(pmr.folder(books) or Path.home()))
+            if d:
+                pmr.set_folder(books, d)
+        finally:
+            books.close()
+        self.fill()
+
     def read_report(self, path: str | None = None, *, run=None) -> dict | None:
         if path is None:
             path, _ = QFileDialog.getOpenFileName(self, "The property manager's report", str(Path.home()),
@@ -261,6 +340,7 @@ class ManagerReportsPage(_CompanyPage):
             error(self, "No books", "Link this company to its books first.")
             return None
         try:
+            path = str(pmr.bring_in(books, path))            # filed with the others (like the Invoice Dump)
             rep = pmr.read(books, path)
             if rep.error:
                 error(self, "Couldn't read the report", rep.error)
@@ -268,7 +348,7 @@ class ManagerReportsPage(_CompanyPage):
             if pmr.already(books, rep) and not confirm(self, "Already posted",
                                                        "This report is already in the books. Look at it anyway?"):
                 return None
-            dlg = ReviewDialog(books, rep, self)
+            dlg = ReviewDialog(books, rep, self, path)
             ok = run(dlg) if run is not None else dlg.exec()
             res = dlg.result_info if ok else None
         finally:

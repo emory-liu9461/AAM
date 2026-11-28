@@ -619,6 +619,17 @@ def process_dump(books: Books, *, read_new: bool = True, min_age_seconds: float 
                 _method, text = read_document(f)
             except Exception:  # noqa: BLE001 - an unreadable file just waits in Not Yet Matched
                 text = ""
+            # a property manager's monthly statement isn't an invoice: it goes to the Manager Reports folder, to be
+            # reviewed and posted there (see pm_reports.py)
+            from . import pm_reports as pmr
+
+            pm_folder = pmr.folder(books)
+            if pm_folder is not None and pmr.looks_like_report(text):
+                pm_folder.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(f), unique_path(pm_folder / f.name))
+                events.append(DumpEvent(f.name, False, reason="a property manager's statement — moved to Manager "
+                                                              "Reports to review"))
+                continue
             info = extract_info(text)
             pending = unique_path(root / PENDING_DIR / f.name)
             shutil.move(str(f), pending)

@@ -294,3 +294,22 @@ def test_old_dump_table_is_upgraded(tmp_path):
     assert "'payable'" in b.conn.execute("SELECT sql FROM sqlite_master WHERE name='dump_files'").fetchone()[0]
     assert b.conn.execute("SELECT original_name, document_id FROM dump_files").fetchone()[:] == ("a.pdf", None)
     b.close()
+
+
+def test_a_managers_statement_goes_to_manager_reports(setup, tmp_path):
+    from am_accounting import pm_reports as pmr
+
+    books, root = setup
+    invoice_pdf(root / "acme oct.pdf", ["ACME PROPERTY MANAGEMENT", "OWNER STATEMENT — October 2026",
+                                       "Rent - Unit 101        1,850.00", "Management fee          (92.50)",
+                                       "Repairs                 (120.00)", "Owner distribution      1,637.50"])
+    invoice_pdf(root / "scan_00042.pdf", HARBOR)
+    events = dump.process_dump(books, min_age_seconds=0)
+    moved = next(e for e in events if e.file == "acme oct.pdf")
+    assert "Manager Reports" in moved.reason
+    pm = pmr.folder(books)
+    assert pm == root.parent / pmr.FOLDER and (pm / "acme oct.pdf").exists()
+    assert [p.name for p in pmr.pending(books)] == ["acme oct.pdf"]             # waiting there to review
+    assert any(e.file == "scan_00042.pdf" and e.matched for e in events)        # invoices as before
+    rep = pmr.read(books, pm / "acme oct.pdf")
+    assert {ln.kind for ln in rep.lines} >= {"income", "expense", "distribution"}

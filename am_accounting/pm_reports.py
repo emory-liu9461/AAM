@@ -18,7 +18,12 @@ Reports aren't uniform, so nothing depends on a layout:
   counted twice and the clearing account shows anything the manager still holds. What you chose is remembered for
   the next report.
 
-Everything stays in the company file on this computer.
+**The folder** — like the Invoice Dump: drop the month's report in the company's *Manager Reports* folder (beside
+its Invoice Dump); new ones are read when you open the tab and listed to review. Once posted, the report is renamed
+with its period ("2026-10-31 Property Manager Report – <file>") and filed in *Posted/<year>/<year-month>*; undoing
+it puts it back.
+
+Everything stays in the company file and folder on this computer.
 """
 
 from __future__ import annotations
@@ -36,6 +41,9 @@ from .books import Books
 from .money import parse_money
 
 CLEARING = "Property Manager Clearing"
+FOLDER = "Manager Reports"
+POSTED_DIR = "Posted"
+EXTENSIONS = {".pdf", ".xlsx", ".xlsm", ".csv", ".txt", ".tsv", ".jpg", ".jpeg", ".png"}
 KINDS = ["income", "expense", "distribution", "skip"]
 KIND_LABELS = {"income": "Income", "expense": "Expense", "distribution": "Distribution to you", "skip": "Skip"}
 
@@ -50,7 +58,8 @@ CREATE TABLE IF NOT EXISTS pm_reports (
     distribution  INTEGER NOT NULL DEFAULT 0,
     entry_id      INTEGER,
     tx_id         INTEGER,
-    posted        TEXT NOT NULL DEFAULT ''
+    posted        TEXT NOT NULL DEFAULT '',
+    file          TEXT NOT NULL DEFAULT ''    -- where it was filed (in the folder), to put it back on undo
 );
 """
 
@@ -135,6 +144,98 @@ class Report:
 
 def ensure_schema(books: Books) -> None:
     books.conn.executescript(SCHEMA)
+    if "file" not in {r[1] for r in books.conn.execute("PRAGMA table_info(pm_reports)")}:
+        with books.conn:
+            books.conn.execute("ALTER TABLE pm_reports ADD COLUMN file TEXT NOT NULL DEFAULT ''")
+
+
+# ---- the folder (like the Invoice Dump) ----
+
+def folder(books: Books) -> Path | None:
+    """The company's Manager Reports folder: the one chosen, else beside its Invoice Dump (its company folder)."""
+    chosen = books._meta("pm_reports_folder")
+    if chosen:
+        return Path(chosen)
+    from .invoice_dump import dump_root
+
+    root = dump_root(books)
+    return root.parent / FOLDER if root is not None else None
+
+
+def set_folder(books: Books, path: str | Path | None) -> None:
+    books._set_meta("pm_reports_folder", str(path) if path else "")
+
+
+def pending(books: Books) -> list[Path]:
+    """Reports dropped in the folder, waiting to be reviewed and posted (not the Posted ones)."""
+    base = folder(books)
+    if base is None or not base.is_dir():
+        return []
+    ensure_schema(books)
+    done = {r[0] for r in books.conn.execute("SELECT hash FROM pm_reports")}
+    out = []
+    for p in sorted(base.iterdir()):
+        if p.is_file() and p.suffix.lower() in EXTENSIONS and not p.name.startswith((".", "~$")):
+            try:
+                if hashlib.sha1(p.read_bytes()).hexdigest() in done:
+                    continue
+            except OSError:
+                continue
+            out.append(p)
+    return out
+
+
+def looks_like_report(text: str) -> bool:
+    """A property manager's owner statement (not an invoice): an owner statement / distribution with rents and
+    expenses on it."""
+    low = text.lower()
+    owner = any(w in low for w in ("owner statement", "owner's statement", "statement to owner", "owner distribution",
+                                   "owner disbursement", "net to owner", "owner draw", "owner report"))
+    rents = any(w in low for w in ("rent", "rental income", "tenant"))
+    costs = any(w in low for w in ("management fee", "mgmt fee", "expenses", "repairs", "maintenance"))
+    return owner and rents and costs
+
+
+def bring_in(books: Books, path: str | Path) -> Path:
+    """A report picked from elsewhere: copied into the folder (so it's filed with the others). Returns its place."""
+    import shutil
+
+    src = Path(path)
+    base = folder(books)
+    if base is None:
+        return src
+    base.mkdir(parents=True, exist_ok=True)
+    if src.parent.resolve() == base.resolve():
+        return src
+    dest = base / src.name
+    n = 1
+    while dest.exists():
+        dest = base / f"{src.stem} ({n}){src.suffix}"
+        n += 1
+    shutil.copy2(src, dest)
+    return dest
+
+
+def _file_posted(books: Books, path: Path, period_end: date) -> str:
+    """Renamed with its period and filed in Posted/<year>/<year-month>; returns where (relative to the folder)."""
+    base = folder(books)
+    if base is None or not path.exists():
+        return ""
+    try:
+        path.relative_to(base)
+    except ValueError:
+        return ""                                   # not in the folder: left where it is
+    dest_dir = base / POSTED_DIR / f"{period_end.year}" / f"{period_end:%Y-%m}"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stem = path.stem if path.stem.startswith(period_end.isoformat()) else \
+        f"{period_end.isoformat()} Property Manager Report – {path.stem}"
+    dest = dest_dir / f"{stem}{path.suffix}"
+    n = 1
+    while dest.exists():
+        dest = dest_dir / f"{stem} ({n}){path.suffix}"
+        n += 1
+    path.rename(dest)
+    return dest.relative_to(base).as_posix()
 
 
 def _key(label: str) -> str:
@@ -336,8 +437,9 @@ def match_deposit(books: Books, amount: int, period_end: date, exclude: set[int]
     return cands[0] if cands else None
 
 
-def post(books: Books, rep: Report) -> dict:
-    """The approved report into the books (see the module's notes). Returns what was done."""
+def post(books: Books, rep: Report, path: str | Path | None = None) -> dict:
+    """The approved report into the books (see the module's notes) — and, from the folder, the file renamed and filed
+    in Posted. Returns what was done."""
     ensure_schema(books)
     if already(books, rep):
         raise ValueError("This report is already in the books")
@@ -365,17 +467,18 @@ def post(books: Books, rep: Report) -> dict:
     tx = match_deposit(books, dist, rep.period_end, taken)
     if tx is not None:
         books.set_category(tx.id, clearing, source="manual")
+    filed = _file_posted(books, Path(path), rep.period_end) if path else ""
     with books.conn:
         books.conn.execute("INSERT INTO pm_reports(hash, name, period_end, income, expenses, distribution, entry_id, "
-                           "tx_id, posted) VALUES (?,?,?,?,?,?,?,?,?)",
+                           "tx_id, posted, file) VALUES (?,?,?,?,?,?,?,?,?,?)",
                            (rep.hash, rep.name, end, rep.total("income"), rep.total("expense"), dist, entry_id,
-                            tx.id if tx else None, date.today().isoformat()))
+                            tx.id if tx else None, date.today().isoformat(), filed))
     learned = _learned(books)                              # remembered for next time
     for ln in rep.lines:
         learned[_key(ln.label)] = {"kind": ln.kind if ln.use else "skip",
                                    "account_id": ln.account_id if ln.kind in ("income", "expense") else None}
     books._set_meta("pm_report_rules", json.dumps(learned))
-    return {"entry_id": entry_id, "deposit": tx, "net": net, "distribution": dist}
+    return {"entry_id": entry_id, "deposit": tx, "net": net, "distribution": dist, "filed": filed}
 
 
 def undo(books: Books, report_id: int) -> None:
@@ -391,5 +494,14 @@ def undo(books: Books, report_id: int) -> None:
             books.set_category(r["tx_id"], None)
         except Exception:  # noqa: BLE001
             pass
+    base = folder(books)
+    if r["file"] and base is not None and (base / r["file"]).exists():     # the file back with the ones to review
+        src = base / r["file"]
+        dest = base / r["name"]
+        n = 1
+        while dest.exists():
+            dest = base / f"{Path(r['name']).stem} ({n}){Path(r['name']).suffix}"
+            n += 1
+        src.rename(dest)
     with books.conn:
         books.conn.execute("DELETE FROM pm_reports WHERE id=?", (report_id,))

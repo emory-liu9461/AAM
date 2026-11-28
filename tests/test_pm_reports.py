@@ -129,3 +129,32 @@ def test_review_dialog(app, tmp_path, monkeypatch):
     dlg.table.cellWidget(i, 4).setCurrentIndex(dlg.table.cellWidget(i, 4).findData(books.account_by_code("6450").id))
     assert dlg.approve() and dlg.result_info["net"] == 3_141_25
     books.close()
+
+
+def test_folder_flow_like_the_invoice_dump(tmp_path):
+    books = _books(tmp_path)
+    base = tmp_path / "Maple Court" / pmr.FOLDER
+    pmr.set_folder(books, base)
+    base.mkdir(parents=True)
+    (base / "Oct statement.csv").write_text(CSV)
+    (base / "notes.docx").write_text("not a report")
+    assert [p.name for p in pmr.pending(books)] == ["Oct statement.csv"]          # waiting to review
+    p = pmr.pending(books)[0]
+    rep = pmr.read(books, p)
+    for ln in rep.lines:
+        if ln.label == "Mystery charge":
+            ln.use = False
+    res = pmr.post(books, rep, p)
+    filed = base / res["filed"]
+    assert res["filed"] == "Posted/2026/2026-10/2026-10-31 Property Manager Report – Oct statement.csv"
+    assert filed.exists() and not p.exists() and pmr.pending(books) == []
+    elsewhere = tmp_path / "Downloads" / "Nov statement.csv"                       # picked from anywhere: copied in
+    elsewhere.parent.mkdir()
+    elsewhere.write_text(CSV.replace("10/31/2026", "11/30/2026"))
+    inside = pmr.bring_in(books, elsewhere)
+    assert inside.parent == base and elsewhere.exists() and [x.name for x in pmr.pending(books)] == [inside.name]
+    (row,) = pmr.posted(books)
+    pmr.undo(books, row["id"])                                                      # back to review
+    assert (base / "Oct statement.csv").exists() and not filed.exists()
+    assert sorted(x.name for x in pmr.pending(books)) == ["Nov statement.csv", "Oct statement.csv"]
+    books.close()
