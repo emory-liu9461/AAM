@@ -40,7 +40,7 @@ def test_next_twelve_months_everything_together(app, tmp_path):
     from am_accounting.gui.master_cash_flow_page import MasterCashFlowPage
 
     page = MasterCashFlowPage(pf)
-    page.fill()
+    page.past.setCurrentIndex(0)                                       # the coming months only
     t = page.table
     labels = [t.item(r, 0).text() for r in range(t.rowCount())]
     assert "Cash flow from businesses" in labels and "Personal cash flow" in labels and "Net cash flow" in labels
@@ -79,4 +79,44 @@ def test_deal_pipeline_deposits_and_cash_to_close(app, tmp_path):
     page.fill()
     labels = [page.table.item(r, 0).text().strip() for r in range(page.table.rowCount())]
     assert "Birch Lane (Under Contract)" in labels and "Cash for deals" in labels
+    pf.close()
+
+
+def test_past_months_are_actual(app, tmp_path):
+    from am_accounting import deal_costs as dc
+    from am_accounting import deals as dl
+    from am_accounting import personal_receipts as prc
+    from am_accounting.books import Books, CompanyProfile, ParsedTransaction
+    from am_accounting.companies import CompanyRegistry
+
+    today = date(2026, 11, 15)
+    reg = CompanyRegistry(tmp_path / "companies.json", tmp_path / "Companies")
+    op = reg.create(CompanyProfile("Maple Court Ltd"))
+    b = Books.open(op)
+    bank = b.account_by_code("1000").id
+    b.import_transactions(bank, [ParsedTransaction(date(2026, 9, 10), "RENT", 10_000_00),
+                                 ParsedTransaction(date(2026, 10, 3), "REPAIRS", -4_000_00)])
+    b.close()
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    h = pfm.Holding("Maple Court", "Real estate", ownership_pct=50, company_path=str(op))
+    pf.save_holding(h)
+    prc.add_manual(pf, "2026-10-12", 300_00, "Loblaws", "Groceries")
+    d = dl.Deal("Birch Lane", stage="Under Contract", equity_cents=100_000_00, closing_date="2027-01-15")
+    dl.save(pf, d)
+    dc.save(pf, d.id, dc.DealCost("Deposit", "deposit", 20_000_00, "2026-10-20", how="bank",
+                                  payer_path=str(tmp_path / "holdco.amdb")))
+    perf = [pfm.performance(pf, h, today)]
+    m = mcf.build(pf, perf, today, past=3)
+    assert m.n_actual == 4 and m.months[:4] == [(2026, 8), (2026, 9), (2026, 10), (2026, 11)]
+    assert m.months[4] == (2026, 12) and len(m.months) == 16
+    biz = m.businesses[0]
+    assert biz.by_month[1] == 5_000_00 and biz.by_month[2] == -2_000_00       # its bank, at our 50%
+    assert m.personal_spend[2] == 300_00                                       # October's groceries
+    deal = next(x for x in m.deals if x.name == "Birch Lane")
+    assert deal.by_month[2] == -20_000_00                                      # the deposit paid in October
+    assert deal.by_month[4 + 1] == -(100_000_00 - 20_000_00)                   # cash to close in January
+    ends = m.cash_end
+    assert ends[3] == m.cash_start                                             # this month: cash now
+    assert ends[2] == m.cash_start - m.net[3]                                  # worked back from it
+    assert ends[4] == m.cash_start + m.net[4]
     pf.close()

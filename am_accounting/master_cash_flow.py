@@ -58,10 +58,22 @@ class MasterCashFlow:
     cash_start_business: int = 0
     cash_start_personal: int = 0
     deals: list[DealFlow] = field(default_factory=list)
+    n_actual: int = 0                      # the first months are actual (past months and this month to date)
 
     @property
     def labels(self) -> list[str]:
         return [f"{MONTH_ABBR[m - 1]} {y}" for y, m in self.months]
+
+    def is_actual(self, i: int) -> bool:
+        return i < self.n_actual
+
+    @property
+    def forecast(self) -> slice:
+        return slice(self.n_actual, len(self.months))
+
+    @property
+    def past(self) -> slice:
+        return slice(0, self.n_actual)
 
     @property
     def business_total(self) -> list[int]:
@@ -85,10 +97,15 @@ class MasterCashFlow:
 
     @property
     def cash_end(self) -> list[int]:
-        out, c = [], self.cash_start
-        for n in self.net:
-            c += n
-            out.append(c)
+        """Cash at each month's end: the past ones worked back from today's cash (today is in the last actual month),
+        the coming ones forward from it."""
+        net, k = self.net, self.n_actual
+        out = []
+        for i in range(len(self.months)):
+            if i < k:
+                out.append(self.cash_start - sum(net[i + 1:k]))
+            else:
+                out.append(self.cash_start + sum(net[k:i + 1]))
         return out
 
 
@@ -122,7 +139,82 @@ def _business(pf, p: pfm.Performance, months: list[tuple[int, int]]) -> Business
     return b
 
 
-def build(pf, performances: list[pfm.Performance] | None = None, today: date | None = None) -> MasterCashFlow:
+def past_months(today: date, n: int) -> list[tuple[int, int]]:
+    """The ``n`` months before this one, and this one (to date)."""
+    out = []
+    for i in range(n, -1, -1):
+        m = today.month - 1 - i
+        out.append((today.year + m // 12, m % 12 + 1))
+    return out
+
+
+def _bank_by_month(path: str, hist: list[tuple[int, int]]) -> dict[tuple[int, int], int]:
+    """The change in a company's bank accounts each month (100%), from its books."""
+    import sqlite3
+    from pathlib import Path
+
+    out: dict[tuple[int, int], int] = {}
+    if not path or not Path(path).exists() or not hist:
+        return out
+    lo, hi = f"{hist[0][0]}-{hist[0][1]:02d}-01", f"{hist[-1][0]}-{hist[-1][1]:02d}-31"
+    try:
+        conn = sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True)
+        try:
+            for d, net in conn.execute(
+                    "SELECT e.date, l.debit_cents - l.credit_cents FROM journal_lines l JOIN journal_entries e "
+                    "ON e.id = l.entry_id JOIN accounts a ON a.id = l.account_id WHERE a.is_bank = 1 "
+                    "AND e.date BETWEEN ? AND ?", (lo, hi)):
+                k = (int(d[:4]), int(d[5:7]))
+                out[k] = out.get(k, 0) + net
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+    return out
+
+
+def _actuals(pf, active, hist, today):
+    """What actually happened in the past months (and this month to date)."""
+    from . import deal_costs as dc
+    from . import deals as dl
+
+    biz = []
+    for p in active:
+        by = _bank_by_month(p.holding.company_path, hist)
+        share = p.holding.ownership_pct / 100
+        biz.append([round(by.get(k, 0) * share) for k in hist])
+    inc, spend, dist = [], [], []
+    years = {}
+    for y, m in hist:
+        if y not in years:
+            years[y] = (pfi.budget(pf, y), pfi.business_income(pf, y).by_month())
+        b, bi = years[y]
+        inc.append(sum(r.months.get(m, 0) for r in b.rows if r.line.group == pfi.INCOME
+                       and r.line.category != pfi.BUSINESS))
+        spend.append(sum(r.months.get(m, 0) for r in b.rows if r.line.group == pfi.EXPENSE))
+        dist.append(bi.get(m, 0))
+    in_portfolio = {str(h.company_path) for h in pf.holdings() if h.company_path}
+    deals: dict[str, tuple[str, list[int]]] = {}
+    try:
+        for d in dl.deals(pf):
+            row = [0] * len(hist)
+            for c in dc.costs(pf, d.id):
+                if not c.how or not c.date or c.payer_path in in_portfolio:   # (a portfolio company's: in its cash)
+                    continue
+                k = (int(c.date[:4]), int(c.date[5:7]))
+                if k in hist:
+                    row[hist.index(k)] -= c.amount_cents
+            if any(row):
+                deals[d.name] = (d.stage, row)
+    except Exception:  # noqa: BLE001
+        pass
+    return biz, inc, spend, dist, deals
+
+
+def build(pf, performances: list[pfm.Performance] | None = None, today: date | None = None, *, past: int = 0
+          ) -> MasterCashFlow:
+    """The next twelve months — and, with ``past``, that many months before this one and this month to date, as
+    they actually were."""
     from . import personal_commentary as pc
 
     today = today or date.today()
@@ -139,7 +231,20 @@ def build(pf, performances: list[pfm.Performance] | None = None, today: date | N
         inc.append(sum(ln.budget for ln in lines if ln.group == pfi.INCOME and ln.category != pfi.BUSINESS))
         spend.append(sum(ln.budget for ln in lines if ln.group == pfi.EXPENSE))
         dist.append(sum(ln.budget for ln in lines if ln.category == pfi.BUSINESS))
-    return MasterCashFlow(months, businesses, inc, spend, dist, cash_biz, pc.cash_now(pf), deal_flows(pf, months, today))
+    deals = deal_flows(pf, months, today)
+    if not past:
+        return MasterCashFlow(months, businesses, inc, spend, dist, cash_biz, pc.cash_now(pf), deals)
+    hist = past_months(today, past)
+    a_biz, a_inc, a_spend, a_dist, a_deals = _actuals(pf, active, hist, today)
+    for b, row in zip(businesses, a_biz):
+        b.by_month = row + b.by_month
+    for d in deals:
+        stage, row = a_deals.pop(d.name, (d.stage, [0] * len(hist)))
+        d.by_month = row + d.by_month
+    for name, (stage, row) in a_deals.items():   # deals with only past payments (closed, dead …)
+        deals.append(DealFlow(name, stage, row + [0] * len(months), "paid"))
+    return MasterCashFlow(hist + months, businesses, a_inc + inc, a_spend + spend, a_dist + dist, cash_biz,
+                          pc.cash_now(pf), deals, len(hist))
 
 
 DEAL_STAGES = ("Due Diligence", "Under Contract")
