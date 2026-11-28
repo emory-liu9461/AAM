@@ -58,7 +58,8 @@ class MasterCashFlow:
     cash_start_business: int = 0
     cash_start_personal: int = 0
     deals: list[DealFlow] = field(default_factory=list)
-    n_actual: int = 0                      # the first months are actual (past months and this month to date)
+    n_actual: int = 0
+    planned: list[DealFlow] = field(default_factory=list)   # items you added (Coming Up → Add Item…)                      # the first months are actual (past months and this month to date)
 
     @property
     def labels(self) -> list[str]:
@@ -84,12 +85,17 @@ class MasterCashFlow:
         return [sum(d.by_month[i] for d in self.deals) for i in range(len(self.months))]
 
     @property
+    def planned_total(self) -> list[int]:
+        return [sum(d.by_month[i] for d in self.planned) for i in range(len(self.months))]
+
+    @property
     def personal_net(self) -> list[int]:
         return [a - b for a, b in zip(self.personal_income, self.personal_spend)]
 
     @property
     def net(self) -> list[int]:
-        return [a + b + c for a, b, c in zip(self.business_total, self.personal_net, self.deal_total)]
+        return [a + b + c + e for a, b, c, e in zip(self.business_total, self.personal_net, self.deal_total,
+                                                     self.planned_total)]
 
     @property
     def cash_start(self) -> int:
@@ -232,8 +238,10 @@ def build(pf, performances: list[pfm.Performance] | None = None, today: date | N
         spend.append(sum(ln.budget for ln in lines if ln.group == pfi.EXPENSE))
         dist.append(sum(ln.budget for ln in lines if ln.category == pfi.BUSINESS))
     deals = deal_flows(pf, months, today)
+    planned = planned_flows(pf, months, today)
     if not past:
-        return MasterCashFlow(months, businesses, inc, spend, dist, cash_biz, pc.cash_now(pf), deals)
+        return MasterCashFlow(months, businesses, inc, spend, dist, cash_biz, pc.cash_now(pf), deals,
+                              planned=planned)
     hist = past_months(today, past)
     a_biz, a_inc, a_spend, a_dist, a_deals = _actuals(pf, active, hist, today)
     for b, row in zip(businesses, a_biz):
@@ -243,8 +251,27 @@ def build(pf, performances: list[pfm.Performance] | None = None, today: date | N
         d.by_month = row + d.by_month
     for name, (stage, row) in a_deals.items():   # deals with only past payments (closed, dead …)
         deals.append(DealFlow(name, stage, row + [0] * len(months), "paid"))
+    for x in planned:
+        x.by_month = [0] * len(hist) + x.by_month
     return MasterCashFlow(hist + months, businesses, a_inc + inc, a_spend + spend, a_dist + dist, cash_biz,
-                          pc.cash_now(pf), deals, len(hist))
+                          pc.cash_now(pf), deals, len(hist), planned)
+
+
+def planned_flows(pf, months: list[tuple[int, int]], today: date) -> list[DealFlow]:
+    """The items you added on Coming Up, in their months (from today on)."""
+    from . import coming_up as cu
+
+    out = []
+    for it in cu.added(pf):
+        if it.date < today.isoformat():
+            continue
+        i = _slot(months, it.date)
+        if i is None:
+            continue
+        row = DealFlow(it.item, it.company or "—", [0] * len(months), f"{it.date}{' — ' + it.note if it.note else ''}")
+        row.by_month[i] = it.amount
+        out.append(row)
+    return out
 
 
 DEAL_STAGES = ("Due Diligence", "Under Contract")
