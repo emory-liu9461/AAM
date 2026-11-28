@@ -61,6 +61,112 @@ def save_received(pf, rows: list[Received]) -> None:
 
 
 @dataclass
+class IncomeLine:
+    """A line of your own income from your businesses (Consulting, Construction, Social media …): what you expect a
+    month."""
+    name: str
+    projected: int = 0            # cents a month
+
+
+DEFAULT_LINES = ["Salary", "Management fee", "Consulting"]
+
+
+def income_lines(pf, year: int) -> list[IncomeLine]:
+    """The year's lines — its own once set, else the latest earlier year's (projections carried over), else the
+    usual ones; plus any kind you've entered income under that isn't a line yet."""
+    allv = _get(pf, "business_income_lines", {})
+    own = allv.get(str(year))
+    if own is None:
+        earlier = sorted((int(y) for y in allv if int(y) < year), reverse=True)
+        own = allv[str(earlier[0])] if earlier else [{"name": n, "projected": 0} for n in DEFAULT_LINES]
+    lines = [IncomeLine(**d) for d in own]
+    have = {ln.name for ln in lines}
+    for r in received(pf):
+        if r.date.startswith(str(year)) and r.kind and r.kind not in have:
+            lines.append(IncomeLine(r.kind))
+            have.add(r.kind)
+    return lines
+
+
+def save_income_lines(pf, year: int, lines: list[IncomeLine]) -> None:
+    allv = _get(pf, "business_income_lines", {})
+    allv[str(year)] = [ln.__dict__ for ln in lines]
+    _put(pf, "business_income_lines", allv)
+
+
+def add_received(pf, r: Received) -> None:
+    date.fromisoformat(r.date)
+    if r.amount <= 0:
+        raise ValueError("Enter the amount")
+    if not r.kind.strip():
+        raise ValueError("Choose the income line")
+    save_received(pf, received(pf) + [r])
+
+
+def delete_received(pf, r: Received) -> None:
+    rows = received(pf)
+    for i, x in enumerate(rows):
+        if x == r:
+            del rows[i]
+            break
+    save_received(pf, rows)
+
+
+@dataclass
+class ScheduleRow:
+    kind: str                     # "distribution" / "line"
+    name: str
+    projected: dict[int, int]     # by month
+    actual: dict[int, int]        # by month
+    note: str = ""                # where the figures came from
+    holding_id: int | None = None
+
+    @property
+    def projected_total(self) -> int:
+        return sum(self.projected.values())
+
+    @property
+    def actual_total(self) -> int:
+        return sum(self.actual.values())
+
+    def projected_to(self, month: int) -> int:
+        return sum(v for m, v in self.projected.items() if m <= month)
+
+
+def income_schedule(pf, year: int) -> tuple[list[ScheduleRow], int]:
+    """Projected against actual, by month: each company's distributions to you (projected = the distributions
+    planned on its Distributions tab, at your share) and each of your own income lines (projected = its amount a
+    month). Returns the rows and the months so far."""
+    from . import distributions as ds
+
+    rows: list[ScheduleRow] = []
+    for h in from_portfolio(pf, year):
+        proj: dict[int, int] = {}
+        try:
+            for p in ds.plans(pf, h.holding_id):
+                if p.date.startswith(str(year)):
+                    m = int(p.date[5:7])
+                    proj[m] = proj.get(m, 0) + round(p.amount * h.share_pct / 100)
+        except Exception:  # noqa: BLE001
+            pass
+        rows.append(ScheduleRow("distribution", h.name, proj, dict(h.by_month),
+                                {"recorded": "Recorded distributions", "company books": "From the company's books"}
+                                .get(h.source, ""), h.holding_id))
+    got = [r for r in received(pf) if r.date.startswith(str(year))]
+    for ln in income_lines(pf, year):
+        act: dict[int, int] = {}
+        for r in got:
+            if r.kind == ln.name:
+                m = int(r.date[5:7])
+                act[m] = act.get(m, 0) + r.amount
+        rows.append(ScheduleRow("line", ln.name, {m: ln.projected for m in range(1, 13)} if ln.projected else {},
+                                act))
+    today = date.today()
+    through = 12 if year < today.year else (today.month if year == today.year else 0)
+    return rows, through
+
+
+@dataclass
 class FromHolding:
     holding_id: int
     name: str

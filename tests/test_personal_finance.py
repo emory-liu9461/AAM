@@ -96,17 +96,30 @@ def test_page(app, tmp_path):
     assert bt.cards["spent"].value.text() == "$750.00"
     inc = page.income
     page.tabs.setCurrentWidget(inc)
-    cols = inc.PORT_COLS
-    assert inc.port.item(0, cols.index("Distributions to you")).text() == "$12,000.00"
-    assert inc.port.item(0, cols.index("Capital returned")).text() == "$5,000.00"
-    assert inc.port.item(0, cols.index("From")).text() == "recorded"
-    inc.add()
-    assert inc.mine.item(0, 0).text() == f"{YEAR}-12-31"         # a past year: dated its last day
-    inc.mine.item(0, 3).setText("2500")
-    inc.mine.cellWidget(0, 2).setCurrentText("Management fee")
+    assert [inc.table.horizontalHeaderItem(c).text() for c in range(6)] == [
+        "Income", "Projected / month", "Projected to date", "Actual to date", "Variance", "Jan"]
+    labels = [inc.table.item(r, 0).text().strip() for r in range(inc.table.rowCount())]
+    d = labels.index(h.name)                                     # the company's distributions
+    assert inc.table.item(d, 3).text() == "$12,000.00" and inc.table.item(d, inc.JAN).text() == "$12,000.00"
+    assert inc.cards["capital"].value.text() == "$5,000.00"
+    assert {"Salary", "Management fee", "Consulting"} <= set(labels)          # the usual lines to start
+    inc.add_line("Construction income", 1_000_00)                            # a line of your own, projected
+    r = [inc.table.item(i, 0).text().strip() for i in range(inc.table.rowCount())].index("Construction income")
+    assert inc.table.item(r, 1).text() == "$1,000.00" and inc.table.item(r, 2).text() == "$12,000.00"
+
+    def entry(dlg):
+        dlg.line.setCurrentText("Management fee")
+        dlg.amount.setValue(2_500)
+        return True
+
+    assert inc.add_income(run=entry)
     saved = pfi.received(pf)
     assert len(saved) == 1 and saved[0].amount == 2_500_00 and saved[0].kind == "Management fee"
+    assert saved[0].date == f"{YEAR}-12-31"                      # a past year: dated its last day
     assert inc.cards["total"].value.text() == "$14,500.00"
+    r = [inc.table.item(i, 0).text().strip() for i in range(inc.table.rowCount())].index("Construction income")
+    inc.table.item(r, 1).setText("2000")                         # projected a month, typed in place
+    assert {ln.name: ln.projected for ln in pfi.income_lines(pf, YEAR)}["Construction income"] == 2_000_00
     page.tabs.setCurrentWidget(bt)                               # the budget picks it up
     biz = next(i for i, (k, x) in enumerate(bt._rows) if k == "line" and x.line.category == pfi.BUSINESS)
     assert bt.table.item(biz, 3).text() == "$14,500.00"
@@ -240,4 +253,30 @@ def test_distributions_paid_in_the_company_books_count_by_themselves(app, tmp_pa
     assert row.by_month == {3: 5_000_00, 9: 3_000_00}
     biz = next(r for r in pfi.budget(pf, 2025).rows if r.line.category == pfi.BUSINESS)
     assert biz.actual == 8_000_00                                                  # on the Budget by itself
+    pf.close()
+
+
+def test_income_entries_and_lines(app, tmp_path):
+    from am_accounting.gui.personal_finance_page import IncomeTab
+
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    pfi.add_received(pf, pfi.Received(f"{YEAR}-03-15", "", "Social media income", 400_00))
+    tab = IncomeTab(pf)
+    tab.year.setValue(YEAR)
+    labels = [tab.table.item(r, 0).text().strip() for r in range(tab.table.rowCount())]
+    assert "Social media income" in labels                       # a line once income is entered under it
+    tab.table.setCurrentCell(labels.index("Social media income"), 0)
+
+    def remove_it(dlg):
+        assert dlg.table.rowCount() == 1
+        dlg.table.selectRow(0)
+        dlg.remove()
+
+    tab.entries(run=remove_it)
+    assert pfi.received(pf) == []
+    with pytest.raises(ValueError):
+        pfi.add_received(pf, pfi.Received(f"{YEAR}-03-15", "", "Consulting", 0))
+    assert [ln.name for ln in pfi.income_lines(pf, YEAR + 1)] == pfi.DEFAULT_LINES
+    pfi.save_income_lines(pf, YEAR, [pfi.IncomeLine("Consulting", 3_000_00)])
+    assert pfi.income_lines(pf, YEAR + 1)[0].projected == 3_000_00            # carried into the next year
     pf.close()

@@ -414,8 +414,60 @@ class BudgetTab(QWidget):
         self.fill()
 
 
+class IncomeDialog(QDialog):
+    """Income from a business: date, amount, its line (Consulting, Construction …), the company and a note."""
+
+    def __init__(self, pf, year: int, lines: list[str], parent=None, line: str = ""):
+        super().__init__(parent)
+        from PySide6.QtCore import QDate
+        from PySide6.QtWidgets import QDateEdit, QDialogButtonBox, QDoubleSpinBox, QFormLayout
+
+        self.setWindowTitle("Add Income")
+        self.resize(460, 0)
+        form = QFormLayout(self)
+        today = date.today()
+        d = today if today.year == year else date(year, 12, 31)
+        self.when = QDateEdit(QDate(d.year, d.month, d.day))
+        self.when.setCalendarPopup(True)
+        self.when.setDisplayFormat("yyyy-MM-dd")
+        form.addRow("Date:", self.when)
+        self.amount = QDoubleSpinBox()
+        self.amount.setRange(0, 1e10)
+        self.amount.setDecimals(2)
+        self.amount.setPrefix("$")
+        self.amount.setGroupSeparatorShown(True)
+        form.addRow("Amount:", self.amount)
+        self.line = QComboBox()
+        self.line.setEditable(True)
+        self.line.addItems(lines)
+        if line:
+            self.line.setCurrentText(line)
+        self.line.setToolTip("Pick a line, or type a new one (it's added to the schedule)")
+        form.addRow("Income line:", self.line)
+        self.company = QComboBox()
+        self.company.setEditable(True)
+        self.company.addItem("")
+        self.company.addItems([h.name for h in pf.holdings()])
+        form.addRow("Company:", self.company)
+        self.note = QLineEdit()
+        form.addRow("Note:", self.note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def received(self) -> pfi.Received:
+        return pfi.Received(self.when.date().toString("yyyy-MM-dd"), self.company.currentText().strip(),
+                            self.line.currentText().strip(), round(self.amount.value() * 100), self.note.text().strip())
+
+
 class IncomeTab(QWidget):
-    """What you took from your businesses: distributions from the portfolio at your share, and your own entries."""
+    """Income from your businesses, projected against actual like the Budget: each company's distributions to you
+    (projected = the distributions planned on its Distributions tab) and your own income lines (Consulting,
+    Construction, Social media … — projected a month, actuals added with Add Income…)."""
+
+    COLS = ["Income", "Projected / month", "Projected to date", "Actual to date", "Variance"] + MONTHS
+    JAN = 5
 
     def __init__(self, pf, parent=None):
         super().__init__(parent)
@@ -428,173 +480,273 @@ class IncomeTab(QWidget):
         self.year = _year_box(self.fill)
         top.addWidget(self.year)
         top.addStretch(1)
+        for text, slot, tip in (("Add Income…", self.add_income, "Income you received: date, amount, its line and "
+                                                                 "company"),
+                                ("Add Line…", self.add_line, "A line of your own, e.g. Construction income"),
+                                ("Remove Line", self.remove_line, "Take the selected line off the schedule"),
+                                ("Entries…", self.entries, "The income entered on the selected line — to check or "
+                                                           "remove")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            if text.startswith("Add Income"):
+                b.setObjectName("primary")
+            b.clicked.connect(lambda *_, s=slot: s())
+            top.addWidget(b)
         lay.addLayout(top)
         cards = QHBoxLayout()
         self.cards = {k: Card(t, small=True) for k, t in (("total", "Income from businesses"),
                                                            ("dist", "Distributions / dividends"),
-                                                           ("other", "Salary, fees and other"),
+                                                           ("other", "Your income lines"),
+                                                           ("vs", "Against projected"),
                                                            ("capital", "Capital returned (not income)"))}
         for c in self.cards.values():
             cards.addWidget(c)
         lay.addLayout(cards)
-        box = _group("Distribution schedule — each company's distributions to you by month, at your ownership (from "
-                     "their cap tables); this is the Business income on your Budget", lay, 2)
-        self.port = QTableWidget(0, len(self.PORT_COLS))
-        self.port.setHorizontalHeaderLabels(self.PORT_COLS)
-        self.port.verticalHeader().hide()
-        self.port.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.port.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        box.addWidget(self.port)
+        from PySide6.QtWidgets import QScrollArea
+
+        body = QWidget()
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSizeConstraint(QVBoxLayout.SizeConstraint.SetMinimumSize)
+        self.table = QTableWidget()
+        self.table.verticalHeader().hide()
+        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
+        self.table.itemChanged.connect(self._edited)
+        self.table.doubleClicked.connect(lambda i: self.entries() if i.column() >= self.JAN else None)
         from .frozen import freeze_first_column
 
-        freeze_first_column(self.port)
-        src = QLabel("<b>From</b>: <i>recorded</i> = distributions entered on the holding (or read from your holding "
-                     "company's books); <i>company books</i> = nothing recorded, so what the company's own books show "
-                     "it paid out (Dividends Paid / Distributions) — added by themselves.")
-        src.setObjectName("hint")
-        src.setWordWrap(True)
-        box.addWidget(src)
-        box = _group("Other income from your businesses — salary, management fees, bonuses …", lay, 2)
-        head = QHBoxLayout()
-        head.addStretch(1)
-        for text, slot in (("Add", self.add), ("Remove", self.remove)):
-            b = QPushButton(text)
-            b.clicked.connect(lambda *_, s=slot: s())
-            head.addWidget(b)
-        box.addLayout(head)
-        self.mine = QTableWidget(0, 5)
-        self.mine.setHorizontalHeaderLabels(["Date", "Company", "Kind", "Amount", "Note"])
-        self.mine.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.mine.verticalHeader().hide()
-        self.mine.itemChanged.connect(lambda *_: self._save())
-        box.addWidget(self.mine)
-        box = _group("By month", lay, 2)
+        freeze_first_column(self.table)
+        bl.addWidget(self.table)
         self.chart = TimeChart("Income from businesses by month (total for the year)", legend_total=True)
-        box.addWidget(self.chart)
-        self._loading = False
+        self.chart.setMinimumHeight(260)
+        bl.addWidget(self.chart)
+        scroll = QScrollArea()
+        scroll.setWidget(body)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        lay.addWidget(scroll, 1)
+        hint = QLabel("Type each line's projected income in Projected / month. Distributions: actuals from what each "
+                      "company paid (recorded, or its own books), projected from the distributions planned on its "
+                      "Distributions tab — at your share. This is the Business income on your Budget.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        self._rows: list = []
         self.fill()
 
-    PORT_COLS = ["Company", "Your share", "From"] + MONTHS + ["Distributions to you", "Capital returned"]
-
-    def _companies(self) -> list[str]:
-        return [h.name for h in self.pf.holdings()]
-
+    # ---- filling ----
     def fill(self) -> None:
-        self._loading = True
-        bi = self.data = pfi.business_income(self.pf, self.year.value())
-        t = self.port
-        rows = [h for h in bi.holdings]
-        t.setRowCount(len(rows) + (1 if rows else 0))
-        for i, h in enumerate(rows):
-            vals = [h.name, f"{h.share_pct:g}%", h.source or "—"] + \
-                   [fmt_money(h.by_month[m]) if h.by_month.get(m) else "" for m in range(1, 13)] + \
-                   [fmt_money(h.distributions), fmt_money(h.capital)]
-            for c, v in enumerate(vals):
-                t.setItem(i, c, _cell(v, right=c != 0 and c != 2, colour=MUTED if c == 2 else None,
-                                      bold=c == len(vals) - 2))
-        if rows:
-            biz = {m: sum(h.by_month.get(m, 0) for h in rows) for m in range(1, 13)}
-            vals = ["Total", "", ""] + [fmt_money(biz[m]) if biz[m] else "" for m in range(1, 13)] + \
-                   [fmt_money(bi.distributions), fmt_money(bi.capital)]
-            for c, v in enumerate(vals):
-                t.setItem(len(rows), c, _cell(v, right=c > 0, bold=True))
-        t.resizeColumnsToContents()
-        t.setColumnWidth(0, max(t.columnWidth(0), 200))
-        m = self.mine
-        m.blockSignals(True)
-        m.setRowCount(0)
-        for r in bi.entered:
-            self._add_row(r)
-        m.blockSignals(False)
-        self._totals()
-        self._loading = False
-
-    def _add_row(self, r: pfi.Received) -> None:
-        m = self.mine
-        i = m.rowCount()
-        m.insertRow(i)
-        m.setItem(i, 0, _cell(r.date, editable=True))
-        comp = QComboBox()
-        comp.setEditable(True)
-        comp.addItems(self._companies())
-        comp.setCurrentText(r.company)
-        comp.currentTextChanged.connect(lambda *_: self._save())
-        m.setCellWidget(i, 1, comp)
-        kind = QComboBox()
-        kind.addItems(pfi.INCOME_KINDS)
-        kind.setCurrentText(r.kind)
-        kind.currentTextChanged.connect(lambda *_: self._save())
-        m.setCellWidget(i, 2, kind)
-        m.setItem(i, 3, _cell(fmt_money(r.amount) if r.amount else "", right=True, editable=True))
-        m.setItem(i, 4, _cell(r.note, editable=True))
-        m.setColumnWidth(1, 220)
-        m.setColumnWidth(2, 160)
-        m.setColumnWidth(3, 120)
-
-    def rows(self) -> list[pfi.Received]:
-        out = []
-        m = self.mine
-        for i in range(m.rowCount()):
-            d = (m.item(i, 0).text() if m.item(i, 0) else "").strip()
-            try:
-                d = date.fromisoformat(d).isoformat()
-            except ValueError:
-                d = date(self.year.value(), 1, 1).isoformat() if not d else d
-            raw = m.item(i, 3).text() if m.item(i, 3) else ""
-            out.append(pfi.Received(d, m.cellWidget(i, 1).currentText().strip(), m.cellWidget(i, 2).currentText(),
-                                    (parse_money(raw) or 0) if raw.strip() else 0,
-                                    (m.item(i, 4).text() if m.item(i, 4) else "").strip()))
-        return out
-
-    def _save(self) -> None:
-        if self._loading:
-            return
-        yr = str(self.year.value())
-        mine = [r for r in self.rows() if len(r.date) == 10]
-        keep = [r for r in pfi.received(self.pf) if not r.date.startswith(yr)]
-        pfi.save_received(self.pf, keep + mine)
-        self.mine.blockSignals(True)
-        for i in range(self.mine.rowCount()):                   # tidy amounts as typed
-            it = self.mine.item(i, 3)
-            v = parse_money(it.text()) if it and it.text().strip() else None
-            if v is not None:
-                it.setText(fmt_money(v))
-        self.mine.blockSignals(False)
-        self.data = pfi.business_income(self.pf, self.year.value())
-        self._totals()
-
-    def _totals(self) -> None:
-        bi = self.data
-        self.cards["total"].set(fmt_money(bi.total), f"{fmt_money(round(bi.total / 12))} a month on average")
-        n_co = sum(1 for h in bi.holdings if h.distributions)
-        self.cards["dist"].set(fmt_money(bi.distributions), f"from {n_co} compan{'y' if n_co == 1 else 'ies'}")
-        n_in = len(bi.entered)
-        self.cards["other"].set(fmt_money(bi.other), f"{n_in} entr{'y' if n_in == 1 else 'ies'}")
-        self.cards["capital"].set(fmt_money(bi.capital), "return of capital, loans repaid, sales")
-        bm = bi.by_month()
         yr = self.year.value()
-        today = date.today()
-        last = 12 if yr < today.year else (today.month if yr == today.year else 1)
-        last = max([last] + [m for m, v in bm.items() if v])
-        ms = range(1, last + 1)
-        self.chart.set_data([f"{yr}-{m:02d}-01" for m in ms], [("Income", [bm[m] for m in ms])],
+        sched, n = pfi.income_schedule(self.pf, yr)
+        self.data = pfi.business_income(self.pf, yr)
+        dist = [r for r in sched if r.kind == "distribution"]
+        own = [r for r in sched if r.kind == "line"]
+        rows: list = [("head", "DISTRIBUTIONS (from your companies)")] + [("row", r) for r in dist] + \
+                     [("total", "Distributions", dist), ("head", "YOUR INCOME LINES")] + [("row", r) for r in own] + \
+                     [("total", "Your income lines", own), ("grand", "Income from businesses", sched)]
+        self._rows = rows
+        t = self.table
+        t.blockSignals(True)
+        t.clear()
+        t.setColumnCount(len(self.COLS))
+        t.setHorizontalHeaderLabels(self.COLS)
+        t.setRowCount(len(rows))
+        for i, row in enumerate(rows):
+            kind = row[0]
+            if kind == "head":
+                t.setItem(i, 0, _cell(row[1], bold=True, colour=MUTED))
+                for c in range(1, len(self.COLS)):
+                    t.setItem(i, c, _cell(""))
+                continue
+            if kind == "row":
+                r = row[1]
+                name = _cell(("    " + r.name))
+                name.setToolTip(r.note)
+                t.setItem(i, 0, name)
+                monthly = r.projected_total / 12 if r.kind == "distribution" else next(iter(r.projected.values()), 0)
+                t.setItem(i, 1, _cell(fmt_money(round(monthly)) if monthly else "", right=True,
+                                      editable=r.kind == "line", colour=MUTED if r.kind == "distribution" else None))
+                ptd, act = r.projected_to(n), r.actual_total
+                var = act - ptd
+                t.setItem(i, 2, _cell(fmt_money(ptd) if r.projected else "", right=True))
+                t.setItem(i, 3, _cell(fmt_money(act), right=True, bold=True))
+                t.setItem(i, 4, _cell(fmt_money(var) if r.projected else "", right=True,
+                                      colour=(NEGATIVE if var < 0 else POSITIVE) if r.projected else None))
+                for m in range(1, 13):
+                    v, p = r.actual.get(m, 0), r.projected.get(m, 0)
+                    colour = None
+                    if p and m <= n and v != p:
+                        colour = POSITIVE if v > p else NEGATIVE
+                    c = _cell(fmt_money(v) if v else "", right=True, colour=colour)
+                    if p:
+                        c.setToolTip(f"Projected {fmt_money(p)} · actual {fmt_money(v)}")
+                    t.setItem(i, self.JAN - 1 + m, c)
+                continue
+            group = row[2]
+            proj = sum(r.projected_total for r in group) / 12
+            ptd = sum(r.projected_to(n) for r in group)
+            act = sum(r.actual_total for r in group)
+            vals = [row[1], fmt_money(round(proj)), fmt_money(ptd), fmt_money(act), fmt_money(act - ptd)] + \
+                   [fmt_money(sum(r.actual.get(m, 0) for r in group)) for m in range(1, 13)]
+            for c, v in enumerate(vals):
+                t.setItem(i, c, _cell(v, right=c > 0, bold=True))
+        t.resizeColumnsToContents()
+        t.setColumnWidth(0, max(t.columnWidth(0), 260))
+        hfm = t.horizontalHeader().fontMetrics()
+        for c in range(1, len(self.COLS)):
+            t.setColumnWidth(c, max(t.columnWidth(c), 92, hfm.horizontalAdvance(self.COLS[c]) + 32))
+        cur = date.today().month if yr == date.today().year else None
+        tint = t.palette().highlight().color()
+        tint.setAlpha(28)
+        if cur:
+            for r_ in range(t.rowCount()):
+                it = t.item(r_, self.JAN + cur - 1)
+                if it is not None:
+                    it.setBackground(tint)
+            h = t.horizontalHeaderItem(self.JAN + cur - 1)
+            f = h.font()
+            f.setBold(True)
+            h.setFont(f)
+        if not isinstance(t.itemDelegate(), _BoxColumn):
+            t.setItemDelegate(_BoxColumn(t, 1))
+        t.blockSignals(False)
+        t.setFixedHeight(t.horizontalHeader().sizeHint().height() + sum(t.rowHeight(r) for r in range(t.rowCount()))
+                         + t.horizontalScrollBar().sizeHint().height() + 2 * t.frameWidth() + 2)
+        self._totals(sched, n)
+
+    def _totals(self, sched, n) -> None:
+        bi = self.data
+        dist = sum(r.actual_total for r in sched if r.kind == "distribution")
+        own = sum(r.actual_total for r in sched if r.kind == "line")
+        ptd = sum(r.projected_to(n) for r in sched)
+        total = dist + own
+        self.cards["total"].set(fmt_money(total), f"{fmt_money(round(total / max(n, 1)))} a month so far")
+        n_co = sum(1 for r in sched if r.kind == "distribution" and r.actual_total)
+        self.cards["dist"].set(fmt_money(dist), f"from {n_co} compan{'y' if n_co == 1 else 'ies'}")
+        self.cards["other"].set(fmt_money(own), f"{sum(1 for r in sched if r.kind == 'line' and r.actual_total)} "
+                                                "line(s) with income")
+        self.cards["vs"].set(fmt_money(total - ptd), f"projected {fmt_money(ptd)} to date",
+                             NEGATIVE if total < ptd else POSITIVE)
+        self.cards["capital"].set(fmt_money(bi.capital), "return of capital, loans repaid, sales")
+        yr = self.year.value()
+        ms = range(1, max(n, 1) + 1)
+        self.chart.set_data([f"{yr}-{m:02d}-01" for m in ms],
+                            [("Actual", [sum(r.actual.get(m, 0) for r in sched) for m in ms]),
+                             ("Projected", [sum(r.projected.get(m, 0) for r in sched) for m in ms])],
                             labels=[MONTHS[m - 1] for m in ms], keep_empty=True)
 
-    def add(self, r: pfi.Received | None = None) -> None:
-        today = date.today()
+    # ---- editing ----
+    def _line_rows(self) -> list[str]:
+        return [ln.name for ln in pfi.income_lines(self.pf, self.year.value())]
+
+    def _edited(self, it: QTableWidgetItem) -> None:
+        if it.column() != 1 or not (0 <= it.row() < len(self._rows)):
+            return
+        row = self._rows[it.row()]
+        if row[0] != "row" or row[1].kind != "line":
+            return
+        raw = it.text().strip()
+        v = parse_money(raw) if raw else 0
+        if v is None:
+            self.fill()
+            return
         yr = self.year.value()
-        d = today if today.year == yr else date(yr, 12, 31)
-        self.mine.blockSignals(True)
-        self._add_row(r or pfi.Received(d.isoformat(), "", "Salary", 0))
-        self.mine.blockSignals(False)
-        self._save()
+        lines = pfi.income_lines(self.pf, yr)
+        for ln in lines:
+            if ln.name == row[1].name:
+                ln.projected = v
+        pfi.save_income_lines(self.pf, yr, lines)
+        self.fill()
 
-    def remove(self) -> None:
-        r = self.mine.currentRow()
-        if r >= 0:
-            self.mine.removeRow(r)
-            self._save()
+    def _selected_line(self) -> str | None:
+        r = self.table.currentRow()
+        if 0 <= r < len(self._rows) and self._rows[r][0] == "row" and self._rows[r][1].kind == "line":
+            return self._rows[r][1].name
+        return None
 
+    def add_income(self, *, run=None) -> bool:
+        dlg = IncomeDialog(self.pf, self.year.value(), self._line_rows(), self, self._selected_line() or "")
+        if not (run(dlg) if run is not None else dlg.exec()):
+            return False
+        try:
+            pfi.add_received(self.pf, dlg.received())
+        except ValueError as e:
+            from .common import error
+
+            error(self, "Couldn't add it", str(e))
+            return False
+        self.fill()
+        return True
+
+    def add_line(self, name: str | None = None, projected: int = 0) -> None:
+        if name is None:
+            name, ok = QInputDialog.getText(self, "Add a line", "Income line (e.g. Construction income):")
+            if not ok:
+                return
+        name = (name or "").strip()
+        if not name:
+            return
+        yr = self.year.value()
+        lines = pfi.income_lines(self.pf, yr)
+        if any(ln.name.lower() == name.lower() for ln in lines):
+            return
+        lines.append(pfi.IncomeLine(name, projected))
+        pfi.save_income_lines(self.pf, yr, lines)
+        self.fill()
+
+    def remove_line(self, name: str | None = None) -> None:
+        name = name or self._selected_line()
+        if not name:
+            return
+        yr = self.year.value()
+        pfi.save_income_lines(self.pf, yr, [ln for ln in pfi.income_lines(self.pf, yr) if ln.name != name])
+        self.fill()
+
+    def entries(self, *, run=None) -> list:
+        """The income entered on the selected line this year: listed, and removable."""
+        from PySide6.QtWidgets import QDialogButtonBox
+
+        name = self._selected_line()
+        yr = str(self.year.value())
+        got = [r for r in pfi.received(self.pf) if r.date.startswith(yr) and (name is None or r.kind == name)]
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Income entered — {name or 'all lines'} ({yr})")
+        dlg.resize(620, 360)
+        v = QVBoxLayout(dlg)
+        t = QTableWidget(len(got), 5)
+        t.setHorizontalHeaderLabels(["Date", "Line", "Company", "Amount", "Note"])
+        t.verticalHeader().hide()
+        t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        t.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        for i, r in enumerate(got):
+            for c, val in enumerate([r.date, r.kind, r.company, fmt_money(r.amount), r.note]):
+                t.setItem(i, c, _cell(val, right=c == 3))
+        v.addWidget(t)
+        dlg.table, dlg.got = t, got
+        rm = QPushButton("Remove Selected")
+
+        def remove():
+            i = t.currentRow()
+            if 0 <= i < len(got):
+                pfi.delete_received(self.pf, got[i])
+                got.pop(i)
+                t.removeRow(i)
+
+        rm.clicked.connect(remove)
+        dlg.remove = remove
+        v.addWidget(rm)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(dlg.reject)
+        bb.accepted.connect(dlg.accept)
+        v.addWidget(bb)
+        if run is not None:
+            run(dlg)
+        else:
+            dlg.exec()
+        self.fill()
+        return got
 
 class PersonalFinancePage(QWidget):
     """Net Worth, Budget and Income from Businesses."""
