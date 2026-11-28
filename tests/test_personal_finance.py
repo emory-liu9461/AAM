@@ -99,7 +99,7 @@ def test_page(app, tmp_path):
     assert [inc.table.horizontalHeaderItem(c).text() for c in range(6)] == [
         "Income", "Projected / month", "Projected to date", "Actual to date", "Variance", "Jan"]
     labels = [inc.table.item(r, 0).text().strip() for r in range(inc.table.rowCount())]
-    d = labels.index(h.name)                                     # the company's distributions
+    d = labels.index(f"{h.name} — distributions")               # the company's distributions
     assert inc.table.item(d, 3).text() == "$12,000.00" and inc.table.item(d, inc.JAN).text() == "$12,000.00"
     assert inc.cards["capital"].value.text() == "$5,000.00"
     assert {"Salary", "Management fee", "Consulting"} <= set(labels)          # the usual lines to start
@@ -279,4 +279,28 @@ def test_income_entries_and_lines(app, tmp_path):
     assert [ln.name for ln in pfi.income_lines(pf, YEAR + 1)] == pfi.DEFAULT_LINES
     pfi.save_income_lines(pf, YEAR, [pfi.IncomeLine("Consulting", 3_000_00)])
     assert pfi.income_lines(pf, YEAR + 1)[0].projected == 3_000_00            # carried into the next year
+    pf.close()
+
+
+def test_income_headings_and_link_to_the_company(app, tmp_path):
+    from am_accounting.gui.personal_finance_page import IncomeTab
+
+    pf, h = _pf(tmp_path)
+    assert pfi.holding_group(h) in pfi.INCOME_GROUPS
+    pfi.save_income_lines(pf, YEAR, [pfi.IncomeLine("YouTube sponsorships", 500_00),
+                                     pfi.IncomeLine("Strategy work", 1_000_00, "Consulting")])
+    assert pfi.income_lines(pf, YEAR)[0].group == "Social media"                 # guessed from the name
+    tab = IncomeTab(pf)
+    tab.year.setValue(YEAR)
+    labels = [tab.table.item(r, 0).text().strip() for r in range(tab.table.rowCount())]
+    assert "SOCIAL MEDIA" in labels and "CONSULTING" in labels and "Income from businesses" == labels[-1]
+    assert labels.index("YouTube sponsorships") == labels.index("SOCIAL MEDIA") + 1
+    assert "Total social media" in labels
+    opened = []
+    tab.open_distributions = opened.append
+    r = next(i for i, x in enumerate(labels) if x.endswith("— distributions"))
+    tab._double(tab.table.model().index(r, 0))
+    assert opened == [h.id]
+    tab.add_line("Duplex rent", 2_000_00, "Real estate")
+    assert {ln.name: ln.group for ln in pfi.income_lines(pf, YEAR)}["Duplex rent"] == "Real estate"
     pf.close()

@@ -513,7 +513,8 @@ class IncomeTab(QWidget):
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         self.table.itemChanged.connect(self._edited)
-        self.table.doubleClicked.connect(lambda i: self.entries() if i.column() >= self.JAN else None)
+        self.table.doubleClicked.connect(self._double)
+        self.open_distributions = None     # (holding id) → that company's Distributions tab (set by the portfolio)
         from .frozen import freeze_first_column
 
         freeze_first_column(self.table)
@@ -540,11 +541,16 @@ class IncomeTab(QWidget):
         yr = self.year.value()
         sched, n = pfi.income_schedule(self.pf, yr)
         self.data = pfi.business_income(self.pf, yr)
-        dist = [r for r in sched if r.kind == "distribution"]
-        own = [r for r in sched if r.kind == "line"]
-        rows: list = [("head", "DISTRIBUTIONS (from your companies)")] + [("row", r) for r in dist] + \
-                     [("total", "Distributions", dist), ("head", "YOUR INCOME LINES")] + [("row", r) for r in own] + \
-                     [("total", "Your income lines", own), ("grand", "Income from businesses", sched)]
+        # under broad headings: Real estate, Private business, Social media, Consulting, Other (each with a subtotal)
+        rows: list = []
+        groups = list(dict.fromkeys(pfi.INCOME_GROUPS + [r.group for r in sched]))
+        for g in groups:
+            members = [r for r in sched if r.group == g]
+            if not members:
+                continue
+            members.sort(key=lambda r: (r.kind != "distribution", r.name.lower()))
+            rows += [("head", g.upper())] + [("row", r) for r in members] + [("total", f"Total {g.lower()}", members)]
+        rows.append(("grand", "Income from businesses", sched))
         self._rows = rows
         t = self.table
         t.blockSignals(True)
@@ -561,8 +567,9 @@ class IncomeTab(QWidget):
                 continue
             if kind == "row":
                 r = row[1]
-                name = _cell(("    " + r.name))
-                name.setToolTip(r.note)
+                name = _cell("    " + r.name + (" — distributions" if r.kind == "distribution" else ""))
+                name.setToolTip((r.note + " · " if r.note else "") + "double-click to open its Distributions tab"
+                                if r.kind == "distribution" else r.note)
                 t.setItem(i, 0, name)
                 monthly = r.projected_total / 12 if r.kind == "distribution" else next(iter(r.projected.values()), 0)
                 t.setItem(i, 1, _cell(fmt_money(round(monthly)) if monthly else "", right=True,
@@ -659,6 +666,17 @@ class IncomeTab(QWidget):
         pfi.save_income_lines(self.pf, yr, lines)
         self.fill()
 
+    def _double(self, index) -> None:
+        r = index.row()
+        if not (0 <= r < len(self._rows)) or self._rows[r][0] != "row":
+            return
+        row = self._rows[r][1]
+        if row.kind == "distribution":
+            if self.open_distributions is not None and row.holding_id is not None:
+                self.open_distributions(row.holding_id)
+        elif index.column() >= self.JAN:
+            self.entries()
+
     def _selected_line(self) -> str | None:
         r = self.table.currentRow()
         if 0 <= r < len(self._rows) and self._rows[r][0] == "row" and self._rows[r][1].kind == "line":
@@ -679,9 +697,14 @@ class IncomeTab(QWidget):
         self.fill()
         return True
 
-    def add_line(self, name: str | None = None, projected: int = 0) -> None:
+    def add_line(self, name: str | None = None, projected: int = 0, group: str | None = None) -> None:
         if name is None:
             name, ok = QInputDialog.getText(self, "Add a line", "Income line (e.g. Construction income):")
+            if not ok:
+                return
+            groups = pfi.INCOME_GROUPS
+            group, ok = QInputDialog.getItem(self, "Add a line", "Under:", groups,
+                                             groups.index(pfi.guess_group(name)), False)
             if not ok:
                 return
         name = (name or "").strip()
@@ -691,7 +714,7 @@ class IncomeTab(QWidget):
         lines = pfi.income_lines(self.pf, yr)
         if any(ln.name.lower() == name.lower() for ln in lines):
             return
-        lines.append(pfi.IncomeLine(name, projected))
+        lines.append(pfi.IncomeLine(name, projected, group or ""))
         pfi.save_income_lines(self.pf, yr, lines)
         self.fill()
 

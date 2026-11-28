@@ -84,3 +84,20 @@ def test_page(app, tmp_path):
     page.toggle_paid()
     assert page.table.item(0, 5).text() == "Paid"
     pf.close()
+
+
+def test_opened_from_income_from_businesses(app, tmp_path):
+    from am_accounting.gui.asset_mgmt import AssetManagementView
+
+    pf, h = _setup(tmp_path)
+    path = str(tmp_path / "p.ampf")
+    pf.close()
+    v = AssetManagementView(path, lambda: [])
+    v.refresh()
+    v.show_personal()
+    asked = []
+    v.show_company.connect(asked.append)
+    v.personal_page.income.open_distributions(h.id)      # what a double-click on its distributions does
+    assert v.tabs.currentWidget() is v.dist_page and v.dist_page.pick.currentData() == h.id
+    assert asked == [h.company_path]                     # the Company box at the top follows
+    v.close()

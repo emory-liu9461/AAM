@@ -60,12 +60,40 @@ def save_received(pf, rows: list[Received]) -> None:
     _put(pf, "business_income", [r.__dict__ for r in rows if r.amount or r.company])
 
 
+INCOME_GROUPS = ["Real estate", "Private business", "Social media", "Consulting", "Other"]
+
+
+def guess_group(name: str) -> str:
+    """The broad heading a line of income goes under, from its name."""
+    low = name.lower()
+    for group, words in (("Real estate", ("rent", "real estate", "property", "construction", "renovation")),
+                         ("Social media", ("social", "youtube", "instagram", "tiktok", "sponsor", "influenc",
+                                           "creator", "content")),
+                         ("Consulting", ("consult", "advis", "coaching")),
+                         ("Private business", ("salary", "management fee", "bonus", "dividend", "business"))):
+        if any(w in low for w in words):
+            return group
+    return "Other"
+
+
+def holding_group(h) -> str:
+    """A company's distributions: Real estate, or Private business."""
+    text = f"{getattr(h, 'type', '')} {getattr(h, 'sector', '')}".lower()
+    return "Real estate" if any(w in text for w in ("real estate", "multifamily", "property", "residential",
+                                                     "commercial", "apartment")) else "Private business"
+
+
 @dataclass
 class IncomeLine:
     """A line of your own income from your businesses (Consulting, Construction, Social media …): what you expect a
-    month."""
+    month, under a broad heading (Real estate, Private business, Social media, Consulting, Other)."""
     name: str
     projected: int = 0            # cents a month
+    group: str = ""
+
+    def __post_init__(self):
+        if not self.group:
+            self.group = guess_group(self.name)
 
 
 DEFAULT_LINES = ["Salary", "Management fee", "Consulting"]
@@ -120,6 +148,7 @@ class ScheduleRow:
     actual: dict[int, int]        # by month
     note: str = ""                # where the figures came from
     holding_id: int | None = None
+    group: str = "Other"          # the broad heading
 
     @property
     def projected_total(self) -> int:
@@ -140,6 +169,7 @@ def income_schedule(pf, year: int) -> tuple[list[ScheduleRow], int]:
     from . import distributions as ds
 
     rows: list[ScheduleRow] = []
+    holdings = {x.id: x for x in pf.holdings()}
     for h in from_portfolio(pf, year):
         proj: dict[int, int] = {}
         try:
@@ -151,7 +181,7 @@ def income_schedule(pf, year: int) -> tuple[list[ScheduleRow], int]:
             pass
         rows.append(ScheduleRow("distribution", h.name, proj, dict(h.by_month),
                                 {"recorded": "Recorded distributions", "company books": "From the company's books"}
-                                .get(h.source, ""), h.holding_id))
+                                .get(h.source, ""), h.holding_id, holding_group(holdings.get(h.holding_id))))
     got = [r for r in received(pf) if r.date.startswith(str(year))]
     for ln in income_lines(pf, year):
         act: dict[int, int] = {}
@@ -160,7 +190,7 @@ def income_schedule(pf, year: int) -> tuple[list[ScheduleRow], int]:
                 m = int(r.date[5:7])
                 act[m] = act.get(m, 0) + r.amount
         rows.append(ScheduleRow("line", ln.name, {m: ln.projected for m in range(1, 13)} if ln.projected else {},
-                                act))
+                                act, group=ln.group))
     today = date.today()
     through = 12 if year < today.year else (today.month if year == today.year else 0)
     return rows, through

@@ -1014,6 +1014,8 @@ class MainWindow(QMainWindow):
                 self.asset_view.open_unnamed.connect(self.open_company_unnamed)
                 self.asset_view.open_review.connect(self.open_company_review)
                 self.asset_view.company_pages.connect(self._show_company_box)
+                self.asset_view.show_company.connect(
+                    lambda p: self.switch_books(p) if not self._is_current(p) else None)
                 self.stack.addWidget(self.asset_view)
                 relax_widths(self.asset_view)
             self._dock_was_visible = self.review_dock.isVisible()

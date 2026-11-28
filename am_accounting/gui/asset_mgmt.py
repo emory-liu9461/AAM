@@ -2243,6 +2243,7 @@ class AssetManagementView(QWidget):
     open_unnamed = Signal(str)   # … Transactions with no customer / vendor (to assign vendors)
     open_review = Signal(str)    # … Transactions to categorize / review
     company_pages = Signal(bool)  # a company's pages shown (True) or the portfolio / deals / personal finance (False)
+    show_company = Signal(str)    # make this company file the one at the top (its pages follow)
 
     def __init__(self, portfolio_path: str | Path, companies_fn, create_company=None, *, refresh: bool = True):
         super().__init__()
@@ -2764,6 +2765,8 @@ class AssetManagementView(QWidget):
 
             self.personal_page = PersonalFinancePage(self.pf, as_of=self._as_of_date)
             self.net_worth_page = self.personal_page.net_worth
+            # a company's distributions on Income from Businesses open its Distributions tab
+            self.personal_page.income.open_distributions = self.open_company_distributions
             i = self.tabs.addTab(self.personal_page, "Personal Finance")
             self.tabs.setTabVisible(i, False)          # opened with its button at the top
             from .. import personal as pers
@@ -2793,6 +2796,20 @@ class AssetManagementView(QWidget):
 
     def show_net_worth(self) -> None:
         self.show_personal("net_worth")
+
+    def open_company_distributions(self, holding_id: int) -> None:
+        """A company's Distributions tab (from Income from Businesses): the company picked at the top, its page open."""
+        h = next((x for x in self.pf.holdings() if x.id == holding_id), None)
+        if h is None:
+            return
+        if h.company_path:
+            self.show_company.emit(h.company_path)          # the Company box at the top follows
+        i = self.co_pick.findData(holding_id)
+        if i >= 0:
+            self.co_pick.setCurrentIndex(i)
+        self.dist_page.fill_pick(self.summary.performances if self.summary else [], holding_id)
+        self.tabs.setCurrentWidget(self.dist_page)
+        self._top_buttons()
 
     def show_company_pages(self) -> None:
         """Back to the company pages (the one open last, or the Dashboard)."""
