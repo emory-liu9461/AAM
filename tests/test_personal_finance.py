@@ -211,7 +211,8 @@ def test_budget_view_toggle(app, tmp_path):
     assert shown() == ["Category", "Budget / month"] and t.item(row, tab.JAN + 5).text() == "$800.00"
     tab.view_btns["actual"].click()
     assert shown() == ["Category", "Actual to date"] and t.item(row, 3).text() == "$1,600.00"
-    assert t.item(row, tab.JAN).text() == "$900.00" and t.item(row, tab.JAN).flags() & Qt.ItemFlag.ItemIsEditable
+    assert t.item(row, tab.JAN).text() == "$900.00"
+    assert not t.item(row, tab.JAN).flags() & Qt.ItemFlag.ItemIsEditable          # actuals: statements, Manual Entry
     pf.close()
 
 

@@ -118,3 +118,56 @@ def test_budget_tab_has_expenses_page(app, tmp_path):
     tab.fill()
     assert tab.views.tabText(2) == "To Review (1)"
     pf.close()
+
+
+def test_manual_entry(app, tmp_path):
+    from PySide6.QtCore import QDate, Qt
+
+    from am_accounting.gui.personal_finance_page import BudgetTab
+
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    folder = tmp_path / "Receipts"
+    prc.set_folder(pf, folder)
+    photo = tmp_path / "IMG_0042.jpg"
+    photo.write_bytes(b"receipt photo")
+    tab = BudgetTab(pf)
+    tab.year.setValue(2026)
+
+    def enter(dlg):
+        dlg.when.setDate(QDate(2026, 5, 9))
+        dlg.amount.setValue(40)
+        dlg.store.setText("Farmers Market")
+        dlg.category.setCurrentIndex(dlg.category.findData("Groceries"))
+        dlg.receipt.setText(str(photo))
+        return dlg.save()
+
+    assert tab.manual_entry(run=enter)
+    assert pst.monthly(pf, 2026)["Groceries"] == {5: 40_00}                # an actual at once
+    r = prc.by_transaction(pf)
+    (rec,) = r.values()
+    assert rec.store == "Farmers Market" and (folder / rec.name).exists()  # copied into Receipts, attached
+    i = next(i for i, (k, x) in enumerate(tab._rows) if k == "line" and x.line.category == "Groceries")
+    may = tab.table.item(i, tab.JAN + 4)
+    assert may.text() == "$40.00" and not may.flags() & Qt.ItemFlag.ItemIsEditable   # from entries, not typed
+    with pytest.raises(ValueError):
+        prc.add_manual(pf, "2026-05-10", 0, "X", "Groceries")
+    pf.close()
+
+
+def test_budget_grid_headings_box_and_this_month(app, tmp_path):
+    from PySide6.QtCore import Qt
+
+    from am_accounting.gui.personal_finance_page import BudgetTab, _BoxColumn
+
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    tab = BudgetTab(pf)
+    tab.year.setValue(date.today().year)
+    t = tab.table
+    fm = t.horizontalHeader().fontMetrics()
+    assert t.columnWidth(1) >= fm.horizontalAdvance("Budget / month") + 16           # not cut off
+    assert isinstance(t.itemDelegate(), _BoxColumn) and t.itemDelegate().column == 1
+    cur = tab.JAN + date.today().month - 1
+    assert t.horizontalHeaderItem(cur).font().bold()
+    assert t.item(3, cur).background().color().alpha() > 0
+    assert t.item(3, cur - 1 if cur > tab.JAN else cur + 1).background().style() == Qt.BrushStyle.NoBrush
+    pf.close()

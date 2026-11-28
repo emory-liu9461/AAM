@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView,
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView,
                                QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import personal_finance as pfi
@@ -395,3 +395,83 @@ class ReviewView(QWidget):
         n = pst.approve(self.pf, [x.id for x in self.txs if x.category])
         self._changed()
         return n
+
+
+class ManualEntryDialog(QDialog):
+    """Date, amount, store / company, budget item and (if you have one) the receipt."""
+
+    def __init__(self, pf, year: int, parent=None):
+        super().__init__(parent)
+        from PySide6.QtCore import QDate
+        from PySide6.QtWidgets import QDateEdit, QDialogButtonBox, QDoubleSpinBox, QFormLayout
+
+        self.pf = pf
+        self.setWindowTitle("Manual Entry")
+        self.resize(520, 0)
+        form = QFormLayout(self)
+        self.when = QDateEdit(QDate.currentDate())
+        self.when.setCalendarPopup(True)
+        self.when.setDisplayFormat("yyyy-MM-dd")
+        form.addRow("Date:", self.when)
+        self.amount = QDoubleSpinBox()
+        self.amount.setRange(0, 1e9)
+        self.amount.setDecimals(2)
+        self.amount.setPrefix("$")
+        self.amount.setGroupSeparatorShown(True)
+        form.addRow("Amount:", self.amount)
+        self.store = QLineEdit()
+        self.store.setPlaceholderText("e.g. Farmers Market, Joe's Plumbing")
+        form.addRow("Store / company:", self.store)
+        self.category = QComboBox()
+        lines = pfi.budget_lines(pf, year)
+        for ln in lines:
+            if ln.group == pfi.EXPENSE:
+                self.category.addItem(ln.category, ln.category)
+        self.category.insertSeparator(self.category.count())
+        for ln in lines:
+            if ln.group == pfi.INCOME and ln.category != pfi.BUSINESS:
+                self.category.addItem(f"{ln.category} (money in)", ln.category)
+        self.store.editingFinished.connect(self._suggest)
+        form.addRow("Budget item:", self.category)
+        row = QHBoxLayout()
+        self.receipt = QLineEdit()
+        self.receipt.setPlaceholderText("Optional — a PDF or photo of the receipt")
+        row.addWidget(self.receipt, 1)
+        pick = QPushButton("Choose…")
+        pick.clicked.connect(self._choose)
+        row.addWidget(pick)
+        form.addRow("Receipt:", row)
+        note = QLabel("Saved as an actual at once (it's yours). A receipt is copied into your Receipts folder and "
+                      "attached.")
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+        form.addRow(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.save)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+        self.tx_id: int | None = None
+
+    def _suggest(self) -> None:
+        cat = pst.guess(self.pf, self.store.text(), -1)
+        if cat:
+            i = self.category.findData(cat)
+            if i >= 0:
+                self.category.setCurrentIndex(i)
+
+    def _choose(self) -> None:
+        f, _ = QFileDialog.getOpenFileName(self, "The receipt", str(Path.home()),
+                                           "Receipts (*.pdf *.jpg *.jpeg *.png *.heic);;All files (*)")
+        if f:
+            self.receipt.setText(f)
+
+    def save(self) -> bool:
+        try:
+            self.tx_id = prc.add_manual(self.pf, self.when.date().toString("yyyy-MM-dd"),
+                                        round(self.amount.value() * 100), self.store.text(),
+                                        self.category.currentData() or "", self.receipt.text().strip() or None)
+        except (ValueError, OSError) as e:
+            error(self, "Couldn't save", str(e))
+            return False
+        self.accept()
+        return True

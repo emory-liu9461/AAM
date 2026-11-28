@@ -252,3 +252,48 @@ def link(pf, receipt_id: int, tx_id: int | None) -> None:
 def path_of(pf, r: Receipt) -> Path | None:
     base = folder(pf)
     return base / r.name if base else None
+
+
+def add_manual(pf, when: str, amount: int, store: str, category: str, receipt: str | Path | None = None,
+               *, income: bool | None = None) -> int:
+    """A purchase (or money in) you enter yourself — date, amount, store or company, budget item and, if you have
+    one, its receipt (copied into your Receipts folder and attached). Approved, so it's an actual at once. Returns
+    the transaction's id."""
+    import shutil
+
+    ready(pf)
+    date.fromisoformat(when)
+    if amount <= 0:
+        raise ValueError("Enter the amount")
+    if not store.strip():
+        raise ValueError("Enter the store or company")
+    if not category:
+        raise ValueError("Choose the budget item")
+    from . import personal_finance as pfi
+
+    if income is None:
+        income = category in pfi.INCOME_CATS or any(
+            ln.category == category and ln.group == pfi.INCOME for ln in pfi.budget_lines(pf, int(when[:4])))
+    signed = amount if income else -amount
+    with pf.conn:
+        tx = pf.conn.execute("INSERT INTO personal_tx(date, description, amount, category, source, dupkey, "
+                             "cat_source, approved) VALUES (?,?,?,?,?,?,?,1)",
+                             (when, store.strip(), signed, category, "Manual entry", "", "manual")).lastrowid
+        pf.conn.execute("UPDATE personal_tx SET dupkey=? WHERE id=?", (f"manual|{tx}", tx))
+    if receipt:
+        src = Path(receipt)
+        base = folder(pf)
+        name = str(src)
+        if base is not None:                 # kept with your other receipts
+            lpth.mkdir(base)
+            dest = base / f"{when} {store.strip()} {src.name}".replace("/", "-")
+            if not lpth.exists(dest):
+                shutil.copy2(lpth.lp(src), lpth.lp(dest))
+            name = dest.name
+            src = dest
+        h = hashlib.sha1(Path(lpth.lp(src)).read_bytes()).hexdigest()
+        with pf.conn:
+            pf.conn.execute("INSERT OR IGNORE INTO personal_receipts(hash, name, date, total, store, tx_id, read_by) "
+                            "VALUES (?,?,?,?,?,?,?)", (h, name, when, amount, store.strip(), tx, "entered"))
+            pf.conn.execute("UPDATE personal_receipts SET tx_id=? WHERE hash=?", (tx, h))
+    return tx

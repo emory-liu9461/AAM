@@ -7,9 +7,10 @@ from __future__ import annotations
 from datetime import date
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
-                               QLineEdit, QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
-                               QVBoxLayout, QWidget)
+                               QLineEdit, QPushButton, QSpinBox, QSplitter, QStyledItemDelegate, QTableWidget,
+                               QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import personal_finance as pfi
 from ..money import fmt_money, parse_money
@@ -54,6 +55,37 @@ def _year_box(on_change) -> QSpinBox:
     return y
 
 
+class _BoxColumn(QStyledItemDelegate):
+    """A thin box around one column (the Budget / month)."""
+
+    def __init__(self, parent, column: int):
+        super().__init__(parent)
+        self.column = column
+
+    def paint(self, painter, option, index) -> None:
+        if index.column() != self.column:
+            super().paint(painter, option, index)
+            return
+        from PySide6.QtGui import QPen
+        from PySide6.QtWidgets import QStyleOptionViewItem
+
+        inner = QStyleOptionViewItem(option)          # the amount off the box's edges
+        inner.rect = option.rect.adjusted(3, 0, -6, 0)
+        super().paint(painter, inner, index)
+
+        r = option.rect.adjusted(1, 0, -2, -1)
+        painter.save()
+        pen = QPen(option.palette.highlight().color(), 1)
+        painter.setPen(pen)
+        painter.drawLine(r.topLeft(), r.bottomLeft())
+        painter.drawLine(r.topRight(), r.bottomRight())
+        if index.row() == 0:
+            painter.drawLine(r.topLeft(), r.topRight())
+        if index.row() == index.model().rowCount() - 1:
+            painter.drawLine(r.bottomLeft(), r.bottomRight())
+        painter.restore()
+
+
 class BudgetTab(QWidget):
     """A monthly budget per category against what actually came in and went out each month."""
 
@@ -87,7 +119,10 @@ class BudgetTab(QWidget):
             self.view_btns[key] = b
             top.addWidget(b)
         top.addStretch(1)
-        for text, slot, tip in (("Import from a Year…", self.import_year,
+        for text, slot, tip in (("Manual Entry…", self.manual_entry,
+                                 "Something not on your bank statements (cash …): date, amount, store or company, "
+                                 "budget item and its receipt"),
+                                ("Import from a Year…", self.import_year,
                                  "Start this year's budget from another year's — its budget, or what you actually "
                                  "spent and earned a month that year"),
                                 ("Add Category…", self.add_category, "A category of your own"),
@@ -143,8 +178,9 @@ class BudgetTab(QWidget):
         self.views.currentChanged.connect(lambda *_: self.views.currentWidget().fill() if self.views.currentWidget()
                                           in (self.expenses, self.review) else None)
         lay.addWidget(self.views, 1)
-        hint = QLabel("Type the monthly budget and each month's actual in the table. Business income comes from "
-                      "Income from Businesses (your distributions and what you took from your companies).")
+        hint = QLabel("Type the monthly budget in Budget / month. The actuals come from your bank statements (once "
+                      "approved on To Review) and Manual Entry… for anything else; Business income comes from Income "
+                      "from Businesses.")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -194,7 +230,7 @@ class BudgetTab(QWidget):
                     if self.mode == "vs" and r.line.budget and m <= n and v != r.line.budget:
                         good = v < r.line.budget if spend else v > r.line.budget
                         colour = POSITIVE if good else NEGATIVE
-                    c = _cell(fmt_money(v) if v else "", right=True, editable=not r.auto, colour=colour)
+                    c = _cell(fmt_money(v) if v else "", right=True, colour=colour)   # from statements & entries
                     if self.mode == "vs" and r.line.budget and m <= n:
                         c.setToolTip(f"Budget {fmt_money(r.line.budget)} · actual {fmt_money(v)} · "
                                      f"{'under' if v <= r.line.budget else 'over'} by "
@@ -227,8 +263,26 @@ class BudgetTab(QWidget):
                 t.setItem(i, c, _cell(v, right=c > 0, bold=True))
         t.resizeColumnsToContents()
         t.setColumnWidth(0, max(t.columnWidth(0), 240))
-        for c in range(1, len(self.COLS)):
-            t.setColumnWidth(c, max(t.columnWidth(c), 92))
+        hfm = t.horizontalHeader().fontMetrics()
+        for c in range(1, len(self.COLS)):              # never narrower than its heading (nothing cut off)
+            t.setColumnWidth(c, max(t.columnWidth(c), 92, hfm.horizontalAdvance(self.COLS[c]) + 32))
+        # this month's column lightly highlighted (this year), the Budget / month column boxed
+        cur = date.today().month if self.year.value() == date.today().year else None
+        tint = t.palette().highlight().color()
+        tint.setAlpha(28)
+        for r in range(t.rowCount()):
+            for c in range(self.JAN, self.JAN + 12):
+                it = t.item(r, c)
+                if it is not None:
+                    it.setBackground(tint if c - self.JAN + 1 == cur else QBrush())
+        for c in range(self.JAN, self.JAN + 12):
+            h = t.horizontalHeaderItem(c)
+            if h is not None:
+                f = h.font()
+                f.setBold(c - self.JAN + 1 == cur)
+                h.setFont(f)
+        if not isinstance(t.itemDelegate(), _BoxColumn):
+            t.setItemDelegate(_BoxColumn(t, 1))
         t.blockSignals(False)
         shown = {"budget": {1}, "actual": {3}, "vs": {1, 2, 3, 4}}[self.mode]
         for c in range(1, self.JAN):
@@ -284,6 +338,15 @@ class BudgetTab(QWidget):
         self.mode = mode
         self.view_btns[mode].setChecked(True)
         self.fill()
+
+    def manual_entry(self, *, run=None) -> bool:
+        from .personal_expenses import ManualEntryDialog
+
+        dlg = ManualEntryDialog(self.pf, self.year.value(), self)
+        if not (run(dlg) if run is not None else dlg.exec()):
+            return False
+        self.fill()
+        return True
 
     def import_year(self, *, run=None) -> bool:
         """Pick a year and whether to take its budget or its actual monthly averages."""
