@@ -166,7 +166,9 @@ def test_button_beside_portfolio_summary(app, tmp_path):
     assert pers.load(v.pf).name == "Pat Lee"
     assert v.personal_page.tabs.cornerWidget() is None                 # the folders are under Personal in the menus
     menus = [a.text() for a in w.menuBar().actions()]
-    assert menus.index("&View") < menus.index("&Personal") < menus.index("&Summary")
+    assert "&View" not in menus and menus.index("&Bookkeeping") < menus.index("&Personal") < menus.index("&Summary")
+    file_items = [a.text() for a in w.menuBar().actions()[0].menu().actions()]
+    assert "&View" in file_items and file_items[-1] == "&Quit"               # View under File
     f = tmp_path / "Mine"
     assert w.personal_settings(run=lambda sd: sd.choose_folder(str(f)) and sd.save())
     assert pers.folder(v.pf) == f and (f / "Net Worth Statements").is_dir() and pers.load(v.pf).name == "Pat Lee"

@@ -158,8 +158,8 @@ class MainWindow(QMainWindow):
         self.mode_tabs.addTab("Company Pages")
         self.mode_tabs.addTab("Accounting")
         self.mode_tabs.setTabToolTip(0, "This company in the portfolio: overview, customers & vendors, financing, "
-                                        "projections… (Ctrl+Shift+M switches)")
-        self.mode_tabs.setTabToolTip(1, "This company's bookkeeping (Ctrl+Shift+M switches)")
+                                        "projections…")
+        self.mode_tabs.setTabToolTip(1, "This company's bookkeeping")
         self.mode_tabs.setCurrentIndex(1)
         self.mode_tabs.currentChanged.connect(lambda i: self.set_mode(("assets", "accounting")[i]))
         hl.addWidget(self.mode_tabs, 0, Qt.AlignmentFlag.AlignBottom)
@@ -280,7 +280,8 @@ class MainWindow(QMainWindow):
         self._action(file_menu, "&Backups && Restore…", self.backups_restore)
         self._action(file_menu, "Portfolio Backups && Restore…", self.portfolio_backups)
         file_menu.addSeparator()
-        self._action(file_menu, "&Quit", self.close, QKeySequence.StandardKey.Quit)
+        # View (the appearance) sits under File, not on the top bar
+        view_menu = file_menu.addMenu("&View")
 
         books_menu = self.menuBar().addMenu("&Bookkeeping")
         self._action(books_menu, "&Auto-Categorize", self.tx_tab.auto_categorize, "Ctrl+Shift+A")
@@ -302,9 +303,6 @@ class MainWindow(QMainWindow):
         books_menu.addSeparator()
         self._action(books_menu, "&GST/HST Return…", self.hst_return, "Ctrl+Shift+H")
 
-        view_menu = self.menuBar().addMenu("&View")
-        self._action(view_menu, "Switch &Accounting / Asset Management", self.toggle_mode, "Ctrl+Shift+M")
-        view_menu.addSeparator()
         appearance = view_menu.addMenu("&Appearance")
         from PySide6.QtGui import QActionGroup
 
@@ -325,6 +323,8 @@ class MainWindow(QMainWindow):
             QGuiApplication.styleHints().colorSchemeChanged.connect(self._system_scheme_changed)
         except AttributeError:
             pass
+        file_menu.addSeparator()
+        self._action(file_menu, "&Quit", self.close, QKeySequence.StandardKey.Quit)
 
         personal_menu = self.menuBar().addMenu("&Personal")
         self._action(personal_menu, "Your &Name && Folders…", self.personal_settings)
