@@ -2568,17 +2568,23 @@ class AssetManagementView(QWidget):
         self.financials.setWordWrap(True)
         dl.addWidget(self.financials)
         lists = QHBoxLayout()
-        vbox = QVBoxLayout()
-        vbox.addWidget(QLabel("<b>Valuations</b> (100% equity value)"))
-        self.val_table = _table(["Date", "Value (100%)", "Our share", "Method", "Note"], 4)
-        vbox.addWidget(self.val_table)
-        vb = QHBoxLayout()
-        for text, slot in [("Add Valuation…", self.add_valuation), ("Delete", self.delete_valuation)]:
-            b = QPushButton(text)
-            b.clicked.connect(slot)
-            vb.addWidget(b)
-        vb.addStretch(1)
-        vbox.addLayout(vb)
+        # cash and distributions for the holding (entered on its Distribution & Valuation tab; valuations too)
+        dbox = QVBoxLayout()
+        dbox.addWidget(QLabel("<b>Cash & distributions</b>"))
+        self.dist_info = QLabel()
+        self.dist_info.setTextFormat(Qt.TextFormat.RichText)
+        self.dist_info.setWordWrap(True)
+        dbox.addWidget(self.dist_info)
+        self.dist_table = _table(["Date", "Amount (100%)", "Our share", "Cash after", "Status"], 4)
+        dbox.addWidget(self.dist_table)
+        db = QHBoxLayout()
+        db.addStretch(1)
+        gd = QPushButton("Distribution && Valuation →")
+        gd.setToolTip("Plan and record distributions, the reserve, and the valuations")
+        gd.clicked.connect(lambda: self._holding_valuation())
+        db.addWidget(gd)
+        dbox.addLayout(db)
+        lists.addLayout(dbox, 1)
         fbox = QVBoxLayout()
         fbox.addWidget(QLabel("<b>Capital flows</b> (from the holding company's side; “(books)” = read from the "
                               "holding company's books)"))
@@ -2591,7 +2597,6 @@ class AssetManagementView(QWidget):
             fb.addWidget(b)
         fb.addStretch(1)
         fbox.addLayout(fb)
-        lists.addLayout(vbox, 1)
         lists.addLayout(fbox, 1)
         dl.addLayout(lists, 1)
         split.addWidget(detail)
@@ -4714,10 +4719,12 @@ class AssetManagementView(QWidget):
     def _show_detail(self) -> None:
         p = self._selected_perf()
         if p is None:
-            self.detail_title.setText("<i>Select a holding to see its valuations, capital flows and financials.</i>")
+            self.detail_title.setText("<i>Select a holding to see its cash, distributions, capital flows and "
+                                      "financials.</i>")
             self.financials.setText("")
-            self.val_table.setRowCount(0)
             self.flow_table.setRowCount(0)
+            self.dist_table.setRowCount(0)
+            self.dist_info.setText("")
             return
         h = p.holding
         bits = [h.type, f"{h.ownership_pct:g}% owned"] + [x for x in (h.sector, h.location) if x]
@@ -4737,13 +4744,7 @@ class AssetManagementView(QWidget):
                 f"net income LTM <b>{fmt_money(f.net_income_ltm)}</b> · cash <b>{fmt_money(f.cash)}</b> · "
                 f"debt <b>{fmt_money(f.debt)}</b> · total assets {fmt_money(f.total_assets)} · liabilities "
                 f"{fmt_money(f.total_liabilities)} · equity <b>{fmt_money(f.equity)}</b>")
-        vals = self.pf.valuations(h.id)
-        self.val_table.setRowCount(len(vals))
-        for r, v in enumerate(reversed(vals)):
-            _set_row(self.val_table, r, [v.date, fmt_money(v.value_cents),
-                                         fmt_money(round(v.value_cents * h.ownership_pct / 100)), v.method, v.note],
-                     {1, 2})
-        self._vals = list(reversed(vals))
+        self._fill_holding_distributions(p)
         flows = self.pf.flows(h.id)
         self.flow_table.setRowCount(len(flows))
         for r, fl in enumerate(reversed(flows)):
@@ -4787,16 +4788,37 @@ class AssetManagementView(QWidget):
             return
         self.open_company.emit(p.holding.company_path)
 
-    def add_valuation(self) -> None:
-        p = self._selected_perf()
-        if p and ValuationDialog(self.pf, p.holding, self).exec():
-            self.refresh()
+    def _fill_holding_distributions(self, p) -> None:
+        """The holding's cash and distributions (planned and paid), from its Distribution & Valuation tab."""
+        from .. import distributions as ds
 
-    def delete_valuation(self) -> None:
-        rows = self.val_table.selectionModel().selectedRows()
-        if rows and confirm(self, "Delete valuation", "Delete the selected valuation?"):
-            self.pf.delete_valuation(self._vals[rows[0].row()].id)
-            self.refresh()
+        try:
+            pos = ds.position(self.pf, p)
+        except Exception as e:  # noqa: BLE001
+            self.dist_info.setText(f"<i>Couldn't work it out: {e}</i>")
+            self.dist_table.setRowCount(0)
+            return
+        paid12 = sum(pos.paid_by_month.values())
+        self.dist_info.setText(
+            (f"Cash <b>{fmt_money(pos.cash)}</b> · reserve {fmt_money(pos.reserve)} · available "
+             f"<b>{fmt_money(pos.available)}</b> · net cash flow {fmt_money(pos.monthly_ncf)} a month"
+             if pos.has_books else "<span style='color:gray'>No books linked — cash isn't known</span>")
+            + f"<br>Planned ahead <b>{fmt_money(pos.planned_ahead)}</b> · paid out in the last 12 months "
+              f"{fmt_money(paid12)} (from the books)")
+        rows = pos.rows
+        self.dist_table.setRowCount(len(rows))
+        for r, x in enumerate(rows):
+            pl = x.plan
+            _set_row(self.dist_table, r, [pl.date, fmt_money(pl.amount), fmt_money(x.ours),
+                                          "" if pl.paid else fmt_money(x.cash_after),
+                                          "Paid" if pl.paid else ("Planned" if x.ok else "Planned — below reserve")],
+                     {1, 2, 3})
+
+    def _holding_valuation(self) -> None:
+        """The selected holding's valuations: its Distribution & Valuation tab."""
+        p = self._selected_perf()
+        if p is not None:
+            self.go_to("valuation", p.holding.id)
 
     def add_flow(self) -> None:
         p = self._selected_perf()

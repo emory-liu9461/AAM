@@ -213,3 +213,23 @@ def test_debt_check_three_ways(app, tmp_path):
     assert len(chk.problems) == 2                      # the valuation's debt vs the loans, and vs the books
     assert any("balance sheet's" in x for x in chk.problems)
     pf.close()
+
+
+def test_holdings_shows_cash_and_distributions(app, tmp_path):
+    from am_accounting.gui.asset_mgmt import AssetManagementView
+
+    pf, h = _setup(tmp_path)
+    ds.set_reserve(pf, h.id, ds.Reserve(30_000_00))
+    ds.save_plan(pf, h.id, ds.Planned(date.today().isoformat(), 40_000_00, "Q4"))
+    path = str(tmp_path / "p.ampf")
+    pf.close()
+    v = AssetManagementView(path, lambda: [])
+    v.refresh()
+    v.table.selectRow(0)
+    v._show_detail()
+    assert "Cash <b>$100,000.00</b>" in v.dist_info.text() and "available <b>$70,000.00</b>" in v.dist_info.text()
+    assert v.dist_table.rowCount() == 1 and v.dist_table.item(0, 2).text() == "$20,000.00"   # our 50%
+    assert not hasattr(v, "val_table")                       # valuations live on Distribution & Valuation
+    v._holding_valuation()
+    assert v.tabs.currentWidget() is v.dist_page
+    v.close()
