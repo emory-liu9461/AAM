@@ -1474,7 +1474,7 @@ def test_company_dropdown_with_asset_and_accounting_tabs(app, tmp_path):
     w = MainWindow(a, registry=reg)
     w.set_mode("accounting")
     tabs = [w.mode_tabs.tabText(i) for i in range(w.mode_tabs.count())]
-    assert tabs == ["Company Pages", "Accounting"] and w.mode_tabs.currentIndex() == 1
+    assert tabs == ["Company Pages", "Accounting – Alpha Ltd"] and w.mode_tabs.currentIndex() == 1
     assert w.company_role.text() == "Operating company"
     w.mode_tabs.setCurrentIndex(0)                      # Asset Management for Alpha
     v = w.asset_view
@@ -1484,6 +1484,10 @@ def test_company_dropdown_with_asset_and_accounting_tabs(app, tmp_path):
     w._on_switcher(w.switcher.currentIndex())
     assert w.books.company_name == "Beta Ltd" and v.co_pick.currentText() == "Beta Ltd"
     assert w.stack.currentWidget() is v
+    assert w.mode_tabs.tabText(1) == "Accounting – Beta Ltd"               # the books of the company shown
+    alpha = next(h.id for h in v.pf.holdings() if h.name == "Alpha Ltd")
+    v.go_to("financing", alpha)                         # switched from within the company pages: books follow
+    assert w.books.company_name == "Alpha Ltd" and w.mode_tabs.tabText(1) == "Accounting – Alpha Ltd"
     w.switcher.setCurrentIndex(w.switcher.findData(hold))
     w._on_switcher(w.switcher.currentIndex())
     assert v.viewing.currentData() and v.viewing.currentData()[0] == "owner"   # its shareholdings

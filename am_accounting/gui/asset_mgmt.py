@@ -2446,6 +2446,8 @@ class AssetManagementView(QWidget):
         pick.addWidget(self.co_title)
         self.co_pick.currentIndexChanged.connect(lambda *_: self._fill_company())
         self.co_pick.currentIndexChanged.connect(lambda *_: self._sync_cv_pick())
+        # whichever way the company pages switch company, the books (Accounting) follow
+        self.co_pick.currentIndexChanged.connect(lambda *_: self._books_follow())
         pick.addWidget(self.co_pick)  # stays hidden
         self.co_info = QLabel()
         self.co_info.setTextFormat(Qt.TextFormat.RichText)
@@ -3720,6 +3722,18 @@ class AssetManagementView(QWidget):
             _set_row(t, len(rows), ["Total", fmt_money(total), "100.0%" if total else "", "", "",
                                     fmt_money(sum(x.outstanding for x in rows)), ""], {1, 2, 3, 5}, bold=True)
             t.resizeColumnsToContents()
+
+    def _books_follow(self) -> None:
+        """The company shown on the company pages is the one whose books Accounting opens."""
+        page = self.tabs.currentWidget() if hasattr(self, "tabs") else None
+        if page is None or self.tabs.currentIndex() == 0 or page in (getattr(self, "deals_page", None),
+                                                                      getattr(self, "personal_page", None),
+                                                                      getattr(self, "contacts_page", None)):
+            return                                   # only while a company's pages are shown
+        hid = self.co_pick.currentData()
+        h = next((x for x in (self.summary.performances if self.summary else []) if x.holding.id == hid), None)
+        if h is not None and h.holding.company_path:
+            self.show_company.emit(h.holding.company_path)
 
     def _sync_cv_pick(self) -> None:
         i = self.cv_pick.findData(self.co_pick.currentData())

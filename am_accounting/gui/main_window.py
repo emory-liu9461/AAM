@@ -557,6 +557,9 @@ class MainWindow(QMainWindow):
 
     def update_title(self) -> None:
         self._update_role_bar()
+        # the Accounting tab names the company whose books it opens (the one on the company pages)
+        self.mode_tabs.setTabText(1, f"Accounting – {self.books.company_name}" if self.books.company_name
+                                  else "Accounting")
         if getattr(self, "mode", "accounting") == "assets":
             self.setWindowTitle(f"{self.books.company_name} · Asset Management — {APP_NAME}")
             return
