@@ -1677,7 +1677,7 @@ class _ListDialog(QDialog):
         m = self.rows[r] if 0 <= r < len(self.rows) else None
         if m is not None and m.auto:
             info(self, "From the records", f"“{m.name}” comes from the holding's acquisition date, its loans or the "
-                                           "exit date (Details…) — change it there.")
+                                           "exit date (Edit Holding…) — change it there.")
             return None
         return m
 
@@ -1750,7 +1750,7 @@ class DashboardPage(_CompanyPage):
         head.addWidget(self.pick_label)
         head.addWidget(self.pick)
         head.addStretch(1)
-        for text, slot in (("Details…", self.edit_details), ("Timeline…", self.edit_timeline),
+        for text, slot in (("Timeline…", self.edit_timeline),
                            ("Weekly Notes…", self.edit_notes), ("Add Valuation…", self.add_valuation),
                            ("Edit Holding…", self.edit_holding), ("Open Company Books", self.open_books)):
             b = QPushButton(text)

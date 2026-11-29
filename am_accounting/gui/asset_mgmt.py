@@ -102,6 +102,25 @@ class HoldingDialog(QDialog):
         form.addRow("Type:", self.type)
         form.addRow("Sector:", self.sector)
         form.addRow("Location:", self.location)
+        # the property's street address and planned exit (were the Dashboard's Details…)
+        from .. import operations as op
+
+        self._dash = op.dash_info(pf, h.id) if h.id else op.DashInfo()
+        self.address = QLineEdit(self._dash.address or "")
+        self.address.setPlaceholderText("e.g. 286 & 296 Saguenay Ave, Oshawa, ON (shown on the Dashboard)")
+        form.addRow("Address:", self.address)
+        exit_row = QHBoxLayout()
+        self.use_exit = QCheckBox("Planned exit date")
+        self.use_exit.setChecked(bool(self._dash.exit_date))
+        self.exit = QDateEdit(_qd(self._dash.exit_date))
+        self.exit.setCalendarPopup(True)
+        self.exit.setDisplayFormat("yyyy-MM-dd")
+        self.exit.setEnabled(self.use_exit.isChecked())
+        self.use_exit.toggled.connect(self.exit.setEnabled)
+        exit_row.addWidget(self.use_exit)
+        exit_row.addWidget(self.exit)
+        exit_row.addStretch(1)
+        form.addRow("Exit:", exit_row)
         form.addRow("Status:", self.status)
 
         # 1. Ownership — a holding company holds its shares
@@ -311,6 +330,11 @@ class HoldingDialog(QDialog):
         except ValueError as e:
             error(self, "Couldn't save", str(e))
             return
+        from .. import operations as op
+
+        self._dash.address = self.address.text().strip()
+        self._dash.exit_date = _iso(self.exit.date()) if self.use_exit.isChecked() else None
+        op.save_dash_info(self.pf, h.id, self._dash)
         self.accept()
 
 
@@ -2492,7 +2516,11 @@ class AssetManagementView(QWidget):
         from .pm_reports_page import ManagerReportsPage
 
         self.pmr_page = ManagerReportsPage(self)
-        pages = (self.dash_page, self.ops_page, self.cash_page, self.capex_page, self.folder_page, self.dist_page)
+        from .checks_page import ChecksPage
+
+        self.checks_page = ChecksPage(self)
+        pages = (self.dash_page, self.ops_page, self.cash_page, self.capex_page, self.folder_page, self.dist_page,
+                 self.checks_page)
         self.tabs.currentChanged.connect(  # each property page shows the latest figures when it's opened
             lambda i: self.tabs.widget(i).fill() if self.tabs.widget(i) in pages else None)
         self.tabs.addTab(self._build_waterfall_tab(), "Waterfall (LP / GP)")
@@ -2715,6 +2743,7 @@ class AssetManagementView(QWidget):
                      "Waterfall (LP / GP)", "Projections"):
             self.tabs.addTab(pages[name], name)
         self.tabs.addTab(self.folder_page, "Deal Folder")     # the company's deal folder (see deal_folders.py)
+        self.tabs.addTab(self.checks_page, "Checks")          # what isn't linked to the books / between tabs
         # cash available and distributions planned / paid, beside Cash Flow (see distributions.py)
         self.tabs.insertTab(self.tabs.indexOf(self.cash_page) + 1, self.dist_page, "Distributions")
         # Customers & Vendors sits in Rent Roll & Operations, following its company
@@ -2735,7 +2764,8 @@ class AssetManagementView(QWidget):
         self.tabs.currentChanged.connect(self._top_buttons)
         self.tabs.currentChanged.connect(lambda *_: self._update_attention())
         for combo in (self.dash_page.pick, self.ops_page.pick, self.cash_page.pick, self.capex_page.pick,
-                      self.fin_pick, self.folder_page.pick, self.dist_page.pick, self.pmr_page.pick):
+                      self.fin_pick, self.folder_page.pick, self.dist_page.pick, self.pmr_page.pick,
+                      self.checks_page.pick):
             combo.currentIndexChanged.connect(lambda *_: self._update_attention())
         self.tabs.setCurrentIndex(0)
         self.tabs.blockSignals(False)
@@ -2803,6 +2833,56 @@ class AssetManagementView(QWidget):
 
     def show_net_worth(self) -> None:
         self.show_personal("net_worth")
+
+    def go_to(self, where: str, holding_id: int | None) -> None:
+        """Open the place a check points to, for that company (see link_check.py)."""
+        h = next((x for x in self.pf.holdings() if x.id == holding_id), None)
+        if h is None:
+            return
+        if where == "books":
+            if h.company_path:
+                self.open_company.emit(h.company_path)
+            return
+        if where == "holdings":
+            self.show_portfolio(self._holdings_page())
+            return
+        if h.company_path:
+            self.show_company.emit(h.company_path)
+        for combo in (self.co_pick,):
+            i = combo.findData(holding_id)
+            if i >= 0:
+                combo.setCurrentIndex(i)
+        perfs = self.summary.performances if self.summary else []
+        page_for = {"financing": self._fin_widget(), "cap_table": self._fin_widget(), "capex": self.capex_page,
+                    "distributions": self.dist_page, "folder": self.folder_page,
+                    "projections": self._tab_named("Projections")}
+        sub_for = {"rent_roll": "Rent Roll", "op_costs": "Operating Costs", "cv": "Customers && Vendors",
+                   "pm_reports": "Manager Reports"}
+        if where in sub_for:
+            self.ops_page.fill_pick(perfs, holding_id)
+            self.tabs.setCurrentWidget(self.ops_page)
+            sub = self.ops_page.sub
+            for k in range(sub.count()):
+                if sub.tabText(k) == sub_for[where]:
+                    sub.setCurrentIndex(k)
+                    break
+        elif page_for.get(where) is not None:
+            w = page_for[where]
+            if hasattr(w, "fill_pick"):
+                w.fill_pick(perfs, holding_id)
+            self.tabs.setCurrentWidget(w)
+        self._top_buttons()
+
+    def _tab_named(self, name: str):
+        return next((self.tabs.widget(i) for i in range(self.tabs.count()) if self.tabs.tabText(i) == name), None)
+
+    def _fin_widget(self):
+        return next((self.tabs.widget(i) for i in range(self.tabs.count())
+                     if self.tabs.tabText(i).startswith("Financing")), None)
+
+    def _holdings_page(self):
+        return next((self.portfolio_tabs.widget(i) for i in range(self.portfolio_tabs.count())
+                     if self.portfolio_tabs.tabText(i) == "Holdings"), None)
 
     def open_company_distributions(self, holding_id: int) -> None:
         """A company's Distributions tab (from Income from Businesses): the company picked at the top, its page open."""
@@ -3647,7 +3727,7 @@ class AssetManagementView(QWidget):
             self.cv_pick.setCurrentIndex(i)
         for combo in (self.fin_pick, self.ops_page.pick, self.cash_page.pick, self.capex_page.pick,
                       self.dash_page.pick, self.folder_page.pick, self.dist_page.pick, self.pmr_page.pick,
-                      self.proj_pick):
+                      self.checks_page.pick, self.proj_pick):
             i = combo.findData(self.co_pick.currentData())
             if i >= 0 and i != combo.currentIndex():
                 combo.setCurrentIndex(i)
@@ -3667,6 +3747,7 @@ class AssetManagementView(QWidget):
                 getattr(self, "folder_page", None): getattr(getattr(self, "folder_page", None), "pick", None),
                 getattr(self, "dist_page", None): getattr(getattr(self, "dist_page", None), "pick", None),
                 getattr(self, "pmr_page", None): getattr(getattr(self, "pmr_page", None), "pick", None),
+                getattr(self, "checks_page", None): getattr(getattr(self, "checks_page", None), "pick", None),
                 getattr(self, "financing_page", None): getattr(self, "fin_pick", None)}.get(w, self.co_pick)
         hid = pick.currentData() if pick is not None else None
         return next((x.holding for x in (self.summary.performances if self.summary else []) if x.holding.id == hid),
@@ -3778,7 +3859,7 @@ class AssetManagementView(QWidget):
         if perf:
             for combo in (self.co_pick, self.cv_pick, self.fin_pick, self.ops_page.pick, self.cash_page.pick,
                           self.capex_page.pick, self.dash_page.pick, self.folder_page.pick, self.dist_page.pick,
-                          self.pmr_page.pick, self.proj_pick):
+                          self.pmr_page.pick, self.checks_page.pick, self.proj_pick):
                 i = combo.findData(perf.holding.id)
                 if i >= 0 and i != combo.currentIndex():
                     combo.setCurrentIndex(i)
@@ -3805,7 +3886,7 @@ class AssetManagementView(QWidget):
         self.fin_pick.blockSignals(False)
         self._fill_financing()
         for page in (self.dash_page, self.ops_page, self.cash_page, self.capex_page, self.folder_page,
-                     self.dist_page, self.pmr_page):
+                     self.dist_page, self.pmr_page, self.checks_page):
             page.fill_pick(s.performances)
         self._fill_company_pick_overview(s)
 
