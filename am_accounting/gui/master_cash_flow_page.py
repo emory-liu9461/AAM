@@ -163,6 +163,17 @@ class MasterCashFlowPage(QWidget):
                 t.setItem(r, 1 + c, cell)
         t.resizeColumnsToContents()
         t.setColumnWidth(0, max(t.columnWidth(0), 300))
+        # a box around this month (the "to date" column; with no past months shown, there's none)
+        from .personal_finance_page import _BoxColumn
+
+        box = t.itemDelegate()
+        if not isinstance(box, _BoxColumn):
+            box = _BoxColumn(t, -1)
+            t.setItemDelegate(box)
+        box.column = k if k else -1
+        if k:
+            t.setColumnWidth(k, t.columnWidth(k) + 14)      # room for the box
+        t.viewport().update()
         ahead = d.cash_end[k:]
         low = min(ahead) if ahead else 0
         when = d.labels[k + ahead.index(low)] if ahead else ""

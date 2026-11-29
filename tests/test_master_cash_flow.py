@@ -199,3 +199,20 @@ def test_cash_coming_in_and_going_out(app, tmp_path):
     labels = [page.table.item(r, 0).text() for r in range(page.table.rowCount())]
     assert labels.index("Cash coming in") < labels.index("Cash going out") < labels.index("Net cash flow")
     pf.close()
+
+
+def test_backups_are_never_pulled_in_as_holdings(tmp_path):
+    from am_accounting.books import Books, CompanyProfile
+    from am_accounting.companies import CompanyRegistry
+
+    reg = CompanyRegistry(tmp_path / "companies.json", tmp_path / "Companies")
+    op = reg.create(CompanyProfile("Maple Ltd"))
+    backup = tmp_path / "Companies" / "Backups" / "Daily" / "Maple Ltd 2026-11-29.amdb"
+    backup.parent.mkdir(parents=True)
+    Books.open(op).close()
+    backup.write_bytes(op.read_bytes())
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    added = pfm.sync_operating_companies(pf, [("Maple Ltd", str(op), "operating"),
+                                              ("Maple Ltd", str(backup), "operating")])
+    assert added == ["Maple Ltd"] and [h.name for h in pf.holdings()] == ["Maple Ltd"]
+    pf.close()

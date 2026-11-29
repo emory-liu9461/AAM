@@ -772,6 +772,8 @@ def sync_operating_companies(pf: Portfolio, companies: list[tuple[str, str, str]
     for name, path, role in companies:
         if role != "operating" or not path or not Path(path).exists():
             continue
+        if any(part.lower() in ("backups", "archive", "archived") for part in Path(path).parts[:-1]):
+            continue                         # a backup or archived copy of a company: never a holding of its own
         if any(_same_file(h.company_path, path) for h in have) or any(_same_file(p, path) for p in skipped):
             continue
         h = next((h for h in have if not h.company_path and h.name.strip().lower() == name.strip().lower()), None)
