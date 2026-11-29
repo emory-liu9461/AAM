@@ -3906,6 +3906,26 @@ class AssetManagementView(QWidget):
         self.fin_check.clicked.connect(lambda: self.fin_lower.setCurrentIndex(1))
         row.addWidget(self.fin_check)
         lay.addLayout(row)
+        # the company has debt the Financing table doesn't show: a correction
+        self.fin_gap = QFrame()
+        self.fin_gap.setObjectName("attention")
+        gl = QHBoxLayout(self.fin_gap)
+        gl.setContentsMargins(12, 6, 8, 6)
+        self.fin_gap_text = QLabel()
+        self.fin_gap_text.setTextFormat(Qt.TextFormat.RichText)
+        self.fin_gap_text.setWordWrap(True)
+        gl.addWidget(self.fin_gap_text, 1)
+        self.fin_gap_add = QPushButton("Add It as a Loan…")
+        self.fin_gap_add.setToolTip("Enter the mortgage or loan (lender, rate, payment, maturity) — the balance is "
+                                    "filled in")
+        self.fin_gap_add.clicked.connect(lambda: self._fin_add_gap_loan())
+        gl.addWidget(self.fin_gap_add)
+        self.fin_gap_clear = QPushButton("It's Not Debt")
+        self.fin_gap_clear.setToolTip("Take the debt off the latest valuation (its equity becomes the whole value)")
+        self.fin_gap_clear.clicked.connect(lambda: self._fin_clear_gap())
+        gl.addWidget(self.fin_gap_clear)
+        self.fin_gap.hide()
+        lay.addWidget(self.fin_gap)
         split = QSplitter(Qt.Orientation.Vertical)
         top = QWidget()
         tl = QVBoxLayout(top)
@@ -4091,6 +4111,21 @@ class AssetManagementView(QWidget):
             f"<b>{fmt_money(tot.debt_service)}</b> a year"
             + (f" · LTV {p.ltv * 100:.0f}%" if p.ltv is not None else "")
             + (f" · next maturity {tot.next_maturity}" if tot.next_maturity else ""))
+        chk = pfm.debt_check(self.pf, p, as_of)
+        gap = chk.shown - chk.financing if pfm._differ(chk.shown, chk.financing) else 0
+        if chk.balance_sheet is not None and pfm._differ(chk.balance_sheet, chk.financing):
+            gap = max(gap, chk.balance_sheet - chk.financing)
+        self._fin_gap_amount = gap
+        self.fin_gap.setVisible(not chk.ok)
+        if not chk.ok:
+            bs = fmt_money(chk.balance_sheet) if chk.balance_sheet is not None else "no books linked"
+            self.fin_gap_text.setText(
+                f"<b>⚠ Debt check</b> — Dashboard <b>{fmt_money(chk.shown)}</b> ({chk.source}) · balance sheet "
+                f"<b>{bs}</b> · Financing (loans) <b>{fmt_money(chk.financing)}</b><br>"
+                + "<br>".join("• " + x[0].upper() + x[1:] for x in chk.problems)
+                + "<br>Add the mortgage or loan so its payments, rate and maturity are tracked, or correct the debt.")
+            self.fin_gap_add.setVisible(gap > 0)
+            self.fin_gap_clear.setVisible(chk.source == "the latest valuation")
         try:
             self._fill_fin_recon(p)
         except Exception as e:  # noqa: BLE001 — the check never stops the page from showing
@@ -4255,6 +4290,30 @@ class AssetManagementView(QWidget):
         if p and LoanDialog(self.pf, p.holding, parent=self).exec():
             self._book_loans(p.holding)
             self.refresh()
+
+    def _fin_add_gap_loan(self, *, run=None) -> bool:
+        """A loan for the debt not on the Financing table, its balance filled in."""
+        p = self._fin_perf()
+        gap = getattr(self, "_fin_gap_amount", 0)
+        if p is None or gap <= 0:
+            return False
+        ln = pfm.Loan("", "Mortgage", principal_cents=gap, balance_cents=gap)
+        dlg = LoanDialog(self.pf, p.holding, ln, self)
+        if not (run(dlg) if run is not None else dlg.exec()):
+            return False
+        self._book_loans(p.holding)
+        self.refresh()
+        return True
+
+    def _fin_clear_gap(self, *, ask: bool = True) -> bool:
+        p = self._fin_perf()
+        if p is None or (ask and not confirm(self, "Not debt", "Take the debt off the latest valuation? Its "
+                                                               "equity becomes the whole value.")):
+            return False
+        if pfm.clear_valuation_debt(self.pf, p.holding.id):
+            self.refresh()
+            return True
+        return False
 
     def _fin_edit_loan(self) -> None:
         p, ln = self._fin_perf(), self._selected_loan()

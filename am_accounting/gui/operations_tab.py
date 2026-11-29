@@ -58,6 +58,17 @@ def _qd(iso: str | None) -> QDate:
     return QDate(d.year, d.month, d.day)
 
 
+def _debt_flag(pf, p) -> str:
+    """A flag when the debt shown, the balance sheet's and the Financing table's don't agree."""
+    try:
+        chk = pfm.debt_check(pf, p)
+    except Exception:  # noqa: BLE001
+        return ""
+    if chk.ok:
+        return ""
+    return "  ⚠ not on Financing" if not chk.financing else "  ⚠ check Financing"
+
+
 class _CompanyPage(QWidget):
     """A page showing one company of the portfolio (picked here, or by Viewing)."""
 
@@ -1848,7 +1859,8 @@ class DashboardPage(_CompanyPage):
         ms = op.milestones(self.pf, h)
         d["timeline"] = [[m.name, m.original or "", m.current or ""] for m in ms]
         d["value"] = [["Current value", fmt_money(p.company_value) if p.company_value is not None else "—"],
-                      ["Total debt", fmt_money(p.debt)], ["LTV", f"{p.ltv * 100:.1f}%" if p.ltv is not None else "—"],
+                      ["Total debt", fmt_money(p.debt) + _debt_flag(self.pf, p)],
+                      ["LTV", f"{p.ltv * 100:.1f}%" if p.ltv is not None else "—"],
                       [f"NAV ({h.ownership_pct:g}% owned)", fmt_money(p.nav)]]
         d["returns"] = [["Invested", fmt_money(p.invested)], ["Distributions to date", fmt_money(p.returned)],
                         ["Total profit", fmt_money(p.gain)], ["MOIC", f"{p.moic:.2f}x" if p.moic is not None else "—"],

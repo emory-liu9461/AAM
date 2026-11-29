@@ -1845,6 +1845,79 @@ def valuation_figures(pf: Portfolio, h: Holding, v: Valuation) -> tuple[int | No
     return (v.value_cents + debt if debt is not None else None), debt, v.value_cents, from_loans
 
 
+def debt_gap(pf: Portfolio, p: "Performance", as_of: date | None = None) -> tuple[int, str]:
+    """(debt not on the Financing table, where that debt comes from): the company's debt (its latest valuation's, or
+    its books') less the loans entered — 0 when they agree (within 1%)."""
+    as_of = as_of or date.today()
+    try:
+        entered = sum(ln.balance for ln in loans(pf, p.holding, as_of))
+    except Exception:  # noqa: BLE001
+        entered = 0
+    gap = (p.debt or 0) - entered
+    if abs(gap) <= max(round(abs(p.debt or 0) * 0.01), 1_000_00):
+        return 0, ""
+    vals = pf.valuations(p.holding.id) if p.holding.id else []
+    src = "the latest valuation" if vals and vals[-1].debt_cents else "the company's books"
+    return gap, src
+
+
+@dataclass
+class DebtCheck:
+    """The company's debt in the three places it shows: the Dashboard (the latest valuation's debt, else the
+    books'), the balance sheet (its books) and the Financing table (the loans entered)."""
+    shown: int
+    source: str                     # where the Dashboard's figure comes from
+    balance_sheet: int | None       # None: no books linked
+    financing: int
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def _differ(a: int, b: int) -> bool:
+    return abs(a - b) > max(round(max(abs(a), abs(b)) * 0.01), 1_000_00)
+
+
+def debt_check(pf: Portfolio, p: "Performance", as_of: date | None = None) -> DebtCheck:
+    """Compare the Dashboard's debt, the balance sheet's and the Financing table's; say what disagrees."""
+    from .money import fmt_money
+
+    as_of = as_of or date.today()
+    try:
+        fin = sum(ln.balance for ln in loans(pf, p.holding, as_of))
+    except Exception:  # noqa: BLE001
+        fin = 0
+    vals = pf.valuations(p.holding.id) if p.holding.id else []
+    src = "the latest valuation" if vals and vals[-1].debt_cents else "the company's books"
+    bs = p.financials.debt if p.has_books else None
+    c = DebtCheck(p.debt or 0, src, bs, fin)
+    if _differ(c.shown, fin):
+        c.problems.append(f"the Dashboard shows {fmt_money(c.shown)} (from {src}) but the Financing table has "
+                          f"{fmt_money(fin)}" + (" — no loans entered" if not fin else ""))
+    if bs is not None and _differ(bs, fin):
+        c.problems.append(f"the balance sheet has {fmt_money(bs)} of debt but the Financing table "
+                          f"{fmt_money(fin)}")
+    if bs is not None and src == "the latest valuation" and _differ(c.shown, bs):
+        c.problems.append(f"the latest valuation's debt ({fmt_money(c.shown)}) isn't the balance sheet's "
+                          f"({fmt_money(bs)})")
+    return c
+
+
+def clear_valuation_debt(pf: Portfolio, holding_id: int) -> bool:
+    """The latest valuation's debt wasn't debt: taken off (its equity becomes the whole value). True if changed."""
+    vals = pf.valuations(holding_id)
+    if not vals or not vals[-1].debt_cents:
+        return False
+    v = vals[-1]
+    with pf.conn:
+        pf.conn.execute("UPDATE valuations SET debt_cents=NULL, value_cents=? WHERE id=?",
+                        (v.company_value_cents if v.company_value_cents is not None else v.value_cents + v.debt_cents,
+                         v.id))
+    return True
+
+
 @dataclass
 class Financing:
     loans: list[Loan]
