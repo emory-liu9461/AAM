@@ -42,6 +42,7 @@ class DealFlow:
     stage: str
     by_month: list[int] = field(default_factory=list)   # money out shown negative
     note: str = ""
+    firm: bool = False            # conditions waived: always in the projections
 
     @property
     def total(self) -> int:
@@ -59,7 +60,9 @@ class MasterCashFlow:
     cash_start_personal: int = 0
     deals: list[DealFlow] = field(default_factory=list)
     n_actual: int = 0
-    planned: list[DealFlow] = field(default_factory=list)   # items you added (Coming Up → Add Item…)                      # the first months are actual (past months and this month to date)
+    planned: list[DealFlow] = field(default_factory=list)   # items you added (Coming Up → Add Item…)
+    potential: list[DealFlow] = field(default_factory=list)  # pipeline deals' own cash flow once they close
+    with_potential: bool = True            # count it in the totals                      # the first months are actual (past months and this month to date)
 
     @property
     def labels(self) -> list[str]:
@@ -85,6 +88,12 @@ class MasterCashFlow:
         return [sum(d.by_month[i] for d in self.deals) for i in range(len(self.months))]
 
     @property
+    def potential_total(self) -> list[int]:
+        """The deals' own cash flow counted: firm ones always, the others when ``with_potential``."""
+        rows = [d for d in self.potential if d.firm or self.with_potential]
+        return [sum(d.by_month[i] for d in rows) for i in range(len(self.months))]
+
+    @property
     def planned_total(self) -> list[int]:
         return [sum(d.by_month[i] for d in self.planned) for i in range(len(self.months))]
 
@@ -94,8 +103,8 @@ class MasterCashFlow:
 
     @property
     def net(self) -> list[int]:
-        return [a + b + c + e for a, b, c, e in zip(self.business_total, self.personal_net, self.deal_total,
-                                                     self.planned_total)]
+        return [a + b + c + e + f for a, b, c, e, f in zip(self.business_total, self.personal_net, self.deal_total,
+                                                           self.planned_total, self.potential_total)]
 
     @property
     def cash_start(self) -> int:
@@ -217,8 +226,56 @@ def _actuals(pf, active, hist, today):
     return biz, inc, spend, dist, deals
 
 
-def build(pf, performances: list[pfm.Performance] | None = None, today: date | None = None, *, past: int = 0
-          ) -> MasterCashFlow:
+def is_firm(d, today: date) -> bool:
+    """Conditions waived: its firm date has come."""
+    return bool(d.firm_date) and d.firm_date[:10] <= today.isoformat()
+
+
+def pipeline_deals(pf, today: date) -> list:
+    """The deals the projections count: under due diligence or contract, and any firm one (conditions waived)."""
+    from . import deals as dl
+
+    try:
+        return [d for d in dl.deals(pf, list(dl.PIPELINE)) if d.stage in DEAL_STAGES or is_firm(d, today)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def potential_flows(pf, months: list[tuple[int, int]], today: date | None = None) -> list[DealFlow]:
+    """Each deal in the pipeline once it closes: a month's cash flow after debt service (its underwriting; NOI when
+    no financing is entered), from the month after its closing date. Firm deals (conditions waived) are marked: they
+    always count."""
+    from . import deals as dl
+
+    today = today or date.today()
+    out = []
+    for d in pipeline_deals(pf, today):
+        if not d.closing_date:
+            continue
+        try:
+            a = dl.analyze(d, dl.underwriting(d))
+            yearly, basis = (a.cash_flow, "cash flow after debt service") if a.debt_service else \
+                (a.noi or d.noi_cents, "NOI (no financing entered)")
+        except Exception:  # noqa: BLE001
+            yearly, basis = d.noi_cents, "NOI"
+        if not yearly:
+            continue
+        c = date.fromisoformat(d.closing_date[:10])
+        start = (c.year + c.month // 12, c.month % 12 + 1)           # the month after closing
+        firm = is_firm(d, today)
+        row = DealFlow(d.name, "Firm" if firm else d.stage, [0] * len(months),
+                       f"from {MONTH_ABBR[start[1] - 1]} {start[0]}: {basis}, {yearly / 100:,.0f} a year"
+                       + (f" — firm since {d.firm_date}" if firm else ""), firm)
+        for i, k in enumerate(months):
+            if k >= start:
+                row.by_month[i] = round(yearly / 12)
+        if any(row.by_month):
+            out.append(row)
+    return out
+
+
+def build(pf, performances: list[pfm.Performance] | None = None, today: date | None = None, *, past: int = 0,
+          with_potential: bool = True) -> MasterCashFlow:
     """The next twelve months — and, with ``past``, that many months before this one and this month to date, as
     they actually were."""
     from . import personal_commentary as pc
@@ -239,9 +296,10 @@ def build(pf, performances: list[pfm.Performance] | None = None, today: date | N
         dist.append(sum(ln.budget for ln in lines if ln.category == pfi.BUSINESS))
     deals = deal_flows(pf, months, today)
     planned = planned_flows(pf, months, today)
+    potential = potential_flows(pf, months, today)
     if not past:
         return MasterCashFlow(months, businesses, inc, spend, dist, cash_biz, pc.cash_now(pf), deals,
-                              planned=planned)
+                              planned=planned, potential=potential, with_potential=with_potential)
     hist = past_months(today, past)
     a_biz, a_inc, a_spend, a_dist, a_deals = _actuals(pf, active, hist, today)
     for b, row in zip(businesses, a_biz):
@@ -251,10 +309,10 @@ def build(pf, performances: list[pfm.Performance] | None = None, today: date | N
         d.by_month = row + d.by_month
     for name, (stage, row) in a_deals.items():   # deals with only past payments (closed, dead …)
         deals.append(DealFlow(name, stage, row + [0] * len(months), "paid"))
-    for x in planned:
+    for x in planned + potential:
         x.by_month = [0] * len(hist) + x.by_month
     return MasterCashFlow(hist + months, businesses, a_inc + inc, a_spend + spend, a_dist + dist, cash_biz,
-                          pc.cash_now(pf), deals, len(hist), planned)
+                          pc.cash_now(pf), deals, len(hist), planned, potential, with_potential)
 
 
 def planned_flows(pf, months: list[tuple[int, int]], today: date) -> list[DealFlow]:
@@ -298,12 +356,9 @@ def deal_flows(pf, months: list[tuple[int, int]], today: date) -> list[DealFlow]
     from . import deals as dl
 
     out = []
-    try:
-        pipeline = dl.deals(pf, list(DEAL_STAGES))
-    except Exception:  # noqa: BLE001
-        return out
-    for d in pipeline:
-        row = DealFlow(d.name, d.stage, [0] * len(months))
+    for d in pipeline_deals(pf, today):
+        row = DealFlow(d.name, "Firm" if is_firm(d, today) else d.stage, [0] * len(months),
+                       firm=is_firm(d, today))
         notes = []
         try:
             lines = dc.costs(pf, d.id)

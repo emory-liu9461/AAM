@@ -150,11 +150,7 @@ def _deal_items(pf, today: date, end: date) -> list[Item]:
     from . import master_cash_flow as mcf
 
     out = []
-    try:
-        pipeline = dl.deals(pf, list(mcf.DEAL_STAGES))
-    except Exception:  # noqa: BLE001
-        return out
-    for d in pipeline:
+    for d in mcf.pipeline_deals(pf, today):           # under due diligence or contract, and firm ones
         paid = 0
         lines = dc.costs(pf, d.id)
         for c in lines:

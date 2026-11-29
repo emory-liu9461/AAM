@@ -37,6 +37,16 @@ class MasterCashFlowPage(QWidget):
         self.past.setToolTip("Show how the months before this one actually went (and this month so far)")
         self.past.currentIndexChanged.connect(lambda *_: self.fill())
         bar.addWidget(self.past)
+        bar.addSpacing(16)
+        from PySide6.QtWidgets import QCheckBox
+
+        self.potential = QCheckBox("Count conditional deals once closed")
+        self.potential.setChecked(True)
+        self.potential.setToolTip("Each pipeline deal's own cash flow (after debt service) from the month after it "
+                                  "closes. Firm deals (conditions waived) always count; this adds the ones still "
+                                  "conditional — what the totals would look like if they close")
+        self.potential.toggled.connect(lambda *_: self.fill())
+        bar.addWidget(self.potential)
         bar.addStretch(1)
         lay.addLayout(bar)
         self.head = QLabel()
@@ -68,7 +78,8 @@ class MasterCashFlowPage(QWidget):
                                           is self.coming else None)
 
     def fill(self) -> None:
-        d = self.data = mcf.build(self.pf, self.performances(), past=self.past.currentData() or 0)
+        d = self.data = mcf.build(self.pf, self.performances(), past=self.past.currentData() or 0,
+                                  with_potential=self.potential.isChecked())
         k = d.n_actual
         heads = [lab + ("\n(to date)" if i == k - 1 else "\n(actual)" if i < k else "") for i, lab in enumerate(d.labels)]
         cols = ["", *heads] + (["Past (actual)"] if k else []) + ["Next 12 months"]
@@ -88,6 +99,14 @@ class MasterCashFlowPage(QWidget):
             rows += [("head", "DEAL PIPELINE (deposits and cash to close)")]
             rows += [("deal", f"    {x.name} ({x.stage})", x.by_month, x.note) for x in d.deals]
             rows += [("total", "Cash for deals", d.deal_total, "")]
+        if d.potential:
+            counted = "firm ones always counted; the others " + ("counted too" if d.with_potential else
+                                                                 "not — tick Count deals once closed")
+            rows += [("head", f"DEALS ONCE CLOSED ({counted})")]
+            rows += [("deal" if d.with_potential or x.firm else "memo",
+                      f"    {x.name} — cash flow once closed" + (" (firm)" if x.firm else ""), x.by_month, x.note)
+                     for x in d.potential]
+            rows += [("total", "Cash flow from deals once closed (counted)", d.potential_total, "")]
         rows += [("head", "PERSONAL (actual, then your budget)" if k else "PERSONAL (your budget)"),
                  ("line", "    Income (not from your businesses)", d.personal_income, ""),
                  ("line", "    Spending", [-x for x in d.personal_spend], ""),
@@ -107,7 +126,7 @@ class MasterCashFlowPage(QWidget):
             if kind in ("head", "memo"):
                 it.setForeground(MUTED)
             if len(row) > 3 and row[3]:
-                it.setToolTip(row[3] if kind == "deal" else f"From its {row[3]}")
+                it.setToolTip(row[3] if kind in ("deal", "memo") else f"From its {row[3]}")
             t.setItem(r, 0, it)
             if kind == "head":
                 continue

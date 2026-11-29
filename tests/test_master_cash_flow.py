@@ -120,3 +120,53 @@ def test_past_months_are_actual(app, tmp_path):
     assert ends[2] == m.cash_start - m.net[3]                                  # worked back from it
     assert ends[4] == m.cash_start + m.net[4]
     pf.close()
+
+
+def test_deals_once_closed_add_their_cash_flow(app, tmp_path):
+    from am_accounting import deals as dl
+
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    today = date(2026, 11, 15)
+    dl.save(pf, dl.Deal("Hamilton", stage="Under Contract", noi_cents=120_000_00, closing_date="2027-01-20"))
+    dl.save(pf, dl.Deal("Just Looking", stage="New", noi_cents=500_000_00, closing_date="2027-01-01"))
+    m = mcf.build(pf, performances=[], today=today)
+    (h,) = m.potential
+    assert h.name == "Hamilton" and h.by_month[:2] == [0, 0]               # Dec, Jan: not yet
+    assert h.by_month[2] == round(h.by_month[2]) and h.by_month[2] != 0      # from February
+    assert all(v == h.by_month[2] for v in h.by_month[2:])
+    with_ = m.net
+    off = mcf.build(pf, performances=[], today=today, with_potential=False)
+    assert [a - b for a, b in zip(with_, off.net)] == h.by_month             # counted only when ticked
+
+    from am_accounting.gui.master_cash_flow_page import MasterCashFlowPage
+
+    page = MasterCashFlowPage(pf)
+    page.past.setCurrentIndex(0)
+    labels = [page.table.item(r, 0).text().strip() for r in range(page.table.rowCount())]
+    assert "Hamilton — cash flow once closed" in labels and "Cash flow from deals once closed (counted)" in labels
+    page.potential.setChecked(False)
+    heads = [page.table.item(r, 0).text() for r in range(page.table.rowCount())]
+    assert any("tick Count deals once closed" in x for x in heads)
+    pf.close()
+
+
+def test_firm_deals_always_count(app, tmp_path):
+    from am_accounting import deals as dl
+
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    today = date(2026, 11, 15)
+    dl.save(pf, dl.Deal("Firm One", stage="Under Contract", noi_cents=60_000_00, firm_date="2026-11-01",
+                        closing_date="2026-12-15"))
+    dl.save(pf, dl.Deal("Still Conditional", stage="Under Contract", noi_cents=60_000_00, firm_date="2026-12-01",
+                        closing_date="2027-01-15"))
+    dl.save(pf, dl.Deal("Waived Early", stage="New", noi_cents=24_000_00, firm_date="2026-11-10",
+                        closing_date="2026-12-31", equity_cents=90_000_00))                         # firm, though still at New
+    off = mcf.build(pf, performances=[], today=today, with_potential=False)
+    by = {x.name: x for x in off.potential}
+    assert by["Firm One"].firm and by["Waived Early"].firm and not by["Still Conditional"].firm
+    counted = off.potential_total
+    assert counted[1] == by["Firm One"].by_month[1] + by["Waived Early"].by_month[1]   # January: the firm ones
+    assert by["Still Conditional"].by_month[2] and counted[2] == by["Firm One"].by_month[2] + \
+        by["Waived Early"].by_month[2]                                            # conditional one left out
+    assert any(x.name == "Waived Early" for x in off.deals)                    # its cash to close too
+    pf.close()
