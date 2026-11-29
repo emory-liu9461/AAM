@@ -231,6 +231,10 @@ def fingerprint(tx: ParsedTransaction, occurrence: int) -> str:
 # ---------------------------------------------------------------------------
 
 
+
+# company files already set up (tables, upgrades, change log) in this session: path → their state then
+_READY: dict[str, tuple | None] = {}
+
 class Books:
     """A company file. Open with ``Books.open(path)`` or ``Books.create(path)``."""
 
@@ -250,6 +254,11 @@ class Books:
         conn = sqlite3.connect(path, factory=_Connection)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        from . import file_cache
+
+        # opened before and not changed since: its tables, upgrades and change log are already in place
+        if not is_new and path != ":memory:" and _READY.get(path) == file_cache.state(path):
+            return cls(conn, path)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)")}
         if cols and "parent_id" not in cols:  # company file from an earlier version
             conn.execute("ALTER TABLE accounts ADD COLUMN parent_id INTEGER REFERENCES accounts(id)")
@@ -270,6 +279,9 @@ class Books:
             history.install(conn, "books")
         except sqlite3.DatabaseError:
             pass       # a read-only file: no history written
+        if path != ":memory:":
+            conn.commit()
+            _READY[path] = file_cache.state(path)
         return books
 
     create = open

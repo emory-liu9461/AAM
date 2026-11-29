@@ -78,7 +78,13 @@ def apply(books: Books, role: str) -> list[str]:
 
 
 def read_role(path) -> str:
-    """A company file's role without opening it for writing."""
+    """A company file's role without opening it for writing (read again only when the file changes)."""
+    from . import file_cache
+
+    return file_cache.cached(path, "role", lambda: _read_role(path))
+
+
+def _read_role(path) -> str:
     import sqlite3
     from pathlib import Path
 

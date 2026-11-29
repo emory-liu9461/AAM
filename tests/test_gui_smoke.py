@@ -1294,6 +1294,7 @@ def test_portfolio_summary_and_company_overview(app, tmp_path, monkeypatch):
     assert fh.item(rows["Total Class A"], 4).text() == "60.00%" and fh.item(rows["Total Class A"], 5).text() == "$700,000.00"
     assert fh.item(rows["Total Class B"], 6).text() == "over by $20,000.00"
     assert fh.item(rows["Sam Roe"], 1).text() == "—"           # same as the investor: no separate company
+    v.show_summary()                                             # the portfolio's tables fill when it's opened
     row = {SUM_ROWS[r]: t.item(r, 1).text() for r in range(len(SUM_ROWS))}
     total = {SUM_ROWS[r]: t.item(r, 2).text() for r in range(len(SUM_ROWS))}
     assert (row["Lender(s)"], row["Principal"], row["Interest rate"], row["Maturity"]) == (

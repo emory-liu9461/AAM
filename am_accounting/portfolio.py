@@ -356,11 +356,21 @@ class Financials:
 
 
 def company_financials(company_path: str | Path, as_of: date | None = None) -> Financials:
-    """Key figures from a company file in this app (opened read-only, then closed)."""
+    """Key figures from a company file in this app (read again only when the file changes)."""
+    import dataclasses
+
+    from . import file_cache
+
+    as_of = as_of or date.today()
+    got = file_cache.cached(company_path, ("financials", as_of.isoformat()),
+                            lambda: _company_financials(company_path, as_of))
+    return dataclasses.replace(got)            # a copy: callers may change theirs
+
+
+def _company_financials(company_path: str | Path, as_of: date) -> Financials:
     from . import receivables as rx
     from .books import Books
 
-    as_of = as_of or date.today()
     out = Financials(as_of.isoformat())
     try:
         books = Books.open(company_path, create=False)
@@ -507,10 +517,18 @@ def monthly_results(company_path: str | Path, end: date | None = None, months: i
 
 def monthly_figures(company_path: str | Path, end: date | None = None, months: int = 12) -> list[dict]:
     """Month by month (oldest first) from a company file: revenue, opex, ebitda, nonop, capex, net_cash_flow,
-    net_income — the same definitions as the last-twelve-months figures."""
-    import calendar
+    net_income — the same definitions as the last-twelve-months figures (read again only when the file changes)."""
+    from . import file_cache
 
     end = end or date.today()
+    got = file_cache.cached(company_path, ("monthly", end.isoformat(), months),
+                            lambda: _monthly_figures(company_path, end, months))
+    return [dict(m) for m in got]
+
+
+def _monthly_figures(company_path: str | Path, end: date, months: int) -> list[dict]:
+    import calendar
+
     if not company_path or not Path(company_path).exists():
         return []
     spans = []
@@ -1736,10 +1754,18 @@ def _loans_ready(pf: Portfolio) -> None:
 
 
 def debt_accounts(company_path: str | Path, as_of: date | None = None) -> list[tuple[int, str, int]]:
-    """[(account id, name, balance owed)] of the loans, mortgages and long-term liabilities in a company's books."""
-    from .books import Books
+    """[(account id, name, balance owed)] of the loans, mortgages and long-term liabilities in a company's books
+    (read again only when the file changes)."""
+    from . import file_cache
 
     as_of = as_of or date.today()
+    return list(file_cache.cached(company_path, ("debt_accounts", as_of.isoformat()),
+                                  lambda: _debt_accounts(company_path, as_of)))
+
+
+def _debt_accounts(company_path: str | Path, as_of: date) -> list[tuple[int, str, int]]:
+    from .books import Books
+
     try:
         books = Books.open(company_path, create=False)
     except Exception:  # noqa: BLE001

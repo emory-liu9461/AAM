@@ -2170,6 +2170,10 @@ def company_columns(t: QTableWidget) -> None:
         if hi is not None:
             hi.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     fit_name_columns(t, min_width=140, max_lines=1, pad=56)
+    if t.columnCount() > 1:                      # every company's box the same width (the widest)
+        widest = max(t.columnWidth(c) for c in range(1, t.columnCount()))
+        for c in range(1, t.columnCount()):
+            t.setColumnWidth(c, widest)
     if not isinstance(t.itemDelegate(), ColumnBoxes):
         t.setItemDelegate(ColumnBoxes(t))
         t.setShowGrid(False)
@@ -2764,6 +2768,7 @@ class AssetManagementView(QWidget):
         self.tabs.addTab(self.deals_page, "Deal Pipeline")
         self.tabs.setTabVisible(self.tabs.indexOf(self.deals_page), False)   # opened with its button at the top
         self.tabs.currentChanged.connect(self._top_buttons)
+        self.tabs.currentChanged.connect(lambda *_: self._fill_deferred())
         self.tabs.currentChanged.connect(lambda *_: self._update_attention())
         for combo in (self.dash_page.pick, self.ops_page.pick, self.cash_page.pick, self.capex_page.pick,
                       self.fin_pick, self.folder_page.pick, self.dist_page.pick, self.pmr_page.pick,
@@ -3000,10 +3005,11 @@ class AssetManagementView(QWidget):
         self.alloc_type.set_parts(sorted(s.by_type.items(), key=lambda kv: -kv[1]))
         self.alloc_holding.set_parts(sorted(((p.holding.name, p.nav) for p in s.performances), key=lambda kv: -kv[1]))
         self._fill_holdings(self.table, s)
-        self._fill_summary(s)
-        self._fill_sources_uses(s)
+        # the portfolio's own tables: now if it's on screen, else when it's opened (switching companies stays quick)
+        self._portfolio_dirty = True
+        if self._portfolio_shown():
+            self._fill_portfolio_tables()
         self._fill_company_pick(s)
-        self._fill_consolidated(s)
         self._fill_managers()
         self._fill_managed()
         self._fill_wf_picker()
@@ -3016,6 +3022,27 @@ class AssetManagementView(QWidget):
         self._show_detail()
         self._left_align_portfolio()
         self._update_attention(force=True)
+
+    def _fill_deferred(self) -> None:
+        """What a refresh left for when it's opened: the portfolio's tables, the projections."""
+        if self._portfolio_shown():
+            self._fill_portfolio_tables()
+        proj = self._tab_named("Projections")
+        if getattr(self, "_proj_dirty", False) and proj is not None and self.tabs.currentWidget() is proj:
+            self._proj_dirty = False
+            self._fill_projections()
+
+    def _portfolio_shown(self) -> bool:
+        return getattr(self, "tabs", None) is None or self.tabs.currentIndex() == 0
+
+    def _fill_portfolio_tables(self) -> None:
+        if not getattr(self, "_portfolio_dirty", False) or self.summary is None:
+            return
+        self._portfolio_dirty = False
+        self._fill_summary(self.summary)
+        self._fill_sources_uses(self.summary)
+        self._fill_consolidated(self.summary)
+        self._left_align_portfolio()
 
     def _left_align_portfolio(self) -> None:
         """The portfolio pages (Summary, Holdings, Consolidated Financials, Managed Companies, Intercompany) read
@@ -3386,7 +3413,11 @@ class AssetManagementView(QWidget):
         i = self.proj_pick.findData(want)
         self.proj_pick.setCurrentIndex(i if i >= 0 else 0)
         self.proj_pick.blockSignals(False)
-        self._fill_projections()
+        proj = self._tab_named("Projections") if hasattr(self, "tabs") else None
+        if proj is None or self.tabs.currentWidget() is proj:
+            self._fill_projections()
+        else:
+            self._proj_dirty = True                    # filled when the Projections tab is opened
 
     def _fill_projections(self) -> None:
         """The portfolio's projections added up (at our share), or one company's: Summary, Revenue & OpEx, CapEx and

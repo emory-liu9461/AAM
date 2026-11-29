@@ -37,11 +37,28 @@ def safe_filename(name: str) -> str:
     return cleaned[:80] or "Company"
 
 
+_RESOLVED: dict[str, Path] = {}
+
+
+def _resolved(p: str | Path) -> Path:
+    """A path's full form, worked out once (resolving touches the disk — slow on OneDrive)."""
+    k = str(p)
+    r = _RESOLVED.get(k)
+    if r is None:
+        r = Path(p).resolve()
+        if len(_RESOLVED) > 5000:
+            _RESOLVED.clear()
+        _RESOLVED[k] = r
+    return r
+
+
 def _same(a: str | Path, b: str | Path) -> bool:
+    if str(a) == str(b):
+        return True
     try:
-        return Path(a).resolve() == Path(b).resolve()
+        return _resolved(a) == _resolved(b)
     except OSError:
-        return str(a) == str(b)
+        return False
 
 
 class CompanyRegistry:
@@ -80,8 +97,14 @@ class CompanyRegistry:
         return next((e for e in self.companies() if e.exists), None)
 
     def _discover(self) -> None:
-        if not self.companies_dir.is_dir():
+        """New company files dropped in the companies folder — looked for again only when the folder changes."""
+        try:
+            stamp = self.companies_dir.stat().st_mtime_ns
+        except OSError:
             return
+        if getattr(self, "_seen", None) == stamp:
+            return
+        self._seen = stamp
         changed = False
         for f in self.companies_dir.glob(f"*{EXTENSION}"):
             if self.find(f) is None:
