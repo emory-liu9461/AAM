@@ -191,7 +191,7 @@ def check(pf, p: pfm.Performance, as_of: date | None = None) -> list[Finding]:
     add(TABS, "Value", bool(vals) or p.has_books,
         "Valued" if vals else ("Valued from its books (book value) — no valuation entered" if p.has_books else
                               "No value yet"),
-        "" if vals else "Holdings → Record Valuation (an appraisal or estimate)", "holdings")
+        "" if vals else "Distribution & Valuation → Add Valuation… (an appraisal or estimate)", "valuation")
     try:
         entered = pfm.entered_shareholders(pf, h.id)
         add(TABS, "Cap table", bool(entered), "Owners entered on the cap table" if entered else

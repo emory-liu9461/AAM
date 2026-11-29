@@ -1751,7 +1751,7 @@ class DashboardPage(_CompanyPage):
         head.addWidget(self.pick)
         head.addStretch(1)
         for text, slot in (("Timeline…", self.edit_timeline),
-                           ("Weekly Notes…", self.edit_notes), ("Add Valuation…", self.add_valuation),
+                           ("Weekly Notes…", self.edit_notes),
                            ("Edit Holding…", self.edit_holding), ("Open Company Books", self.open_books)):
             b = QPushButton(text)
             b.clicked.connect(slot)
@@ -1760,6 +1760,7 @@ class DashboardPage(_CompanyPage):
         self.page = QTextBrowser()
         self.page.setFrameShape(QTextBrowser.Shape.NoFrame)
         self.page.setOpenLinks(False)
+        self.page.anchorClicked.connect(self._go)        # a figure's link: where it comes from
         self.page.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         outer.addWidget(self.page, 1)
         self.title = QLabel()   # (kept for the window's state; the page carries the title)
@@ -1778,6 +1779,14 @@ class DashboardPage(_CompanyPage):
             info_.exit_date = d.exit.date().toString("yyyy-MM-dd") if d.use_exit.isChecked() else None
             op.save_dash_info(self.pf, p.holding.id, info_)
             self.fill()
+
+    def _go(self, url) -> None:
+        """A figure clicked on the Dashboard: open the tab it comes from (nothing is typed here)."""
+        target = url.toString()
+        p = self.perf()
+        go_to = getattr(self.view, "go_to", None)
+        if target.startswith("go:") and p is not None and go_to is not None:
+            go_to(target[3:], p.holding.id)
 
     def add_valuation(self) -> None:
         from .asset_mgmt import ValuationDialog
@@ -1934,7 +1943,7 @@ class DashboardPage(_CompanyPage):
         esc = _html.escape
 
         def section(title: str, rows_: list[list[str]], heads: list[str] | None = None, *, bold_last=False,
-                    empty="—", sub: str = "", late: set[int] = frozenset()) -> str:
+                    empty="—", sub: str = "", late: set[int] = frozenset(), links: dict | None = None) -> str:
             out = [f"<p style='margin:18px 0 4px 0; color:{accent}; font-size:8.5pt; font-weight:700'>"
                    f"{esc(title.upper())}{f' &nbsp;<span style=\"color:{muted}; font-weight:400\">{esc(sub)}</span>' if sub else ''}"
                    "</p>"]
@@ -1952,8 +1961,11 @@ class DashboardPage(_CompanyPage):
                     colour = red if (k > 0 and (x.startswith("(") or (r in late and k == 2))) else \
                         (muted if k == 0 and not weight else text)
                     width = " width='42%'" if k == 0 and len(row) == 2 else ""
+                    body = esc(x) or "&nbsp;"
+                    if k == 0 and links and r in links:      # linked: click it to open where it comes from
+                        body = f"<a href='go:{links[r]}' style='color:{accent}; text-decoration:none'>{body}</a>"
                     cells.append(f"<td{width} align='{'left' if k == 0 else 'right'}' style='{weight}color:{colour}'>"
-                                 f"{esc(x) or '&nbsp;'}</td>")   # an empty cell would drop the gap below
+                                 f"{body}</td>")   # an empty cell would drop the gap below
                 out.append("<tr>" + "".join(cells) + "</tr>")
             out.append("</table>")
             return "".join(out)
@@ -1962,7 +1974,9 @@ class DashboardPage(_CompanyPage):
         left = (section("Property", d["property"]) +
                 section("Timeline", d["timeline"], ["", "Original", "Current"], late=late_rows,
                         empty="No milestones yet — Timeline…") +
-                section("Value", d["value"], bold_last=True) + section("Returns", d["returns"]))
+                section("Value", d["value"], bold_last=True, sub="click a figure for where it comes from",
+                        links={0: "valuation", 1: "financing", 3: "valuation"}) +
+                section("Returns", d["returns"], links={1: "distributions"}))
         mid = (section("Rental status", d["rental"], ["", "Last 12 months", "Run-rate", "Next 12"], bold_last=True) +
                section("Operations", d["operations"], sub="last 12 months, from the books",
                        empty="Not linked to its books") +

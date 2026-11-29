@@ -2745,7 +2745,7 @@ class AssetManagementView(QWidget):
         self.tabs.addTab(self.folder_page, "Deal Folder")     # the company's deal folder (see deal_folders.py)
         self.tabs.addTab(self.checks_page, "Checks")          # what isn't linked to the books / between tabs
         # cash available and distributions planned / paid, beside Cash Flow (see distributions.py)
-        self.tabs.insertTab(self.tabs.indexOf(self.cash_page) + 1, self.dist_page, "Distributions")
+        self.tabs.insertTab(self.tabs.indexOf(self.cash_page) + 1, self.dist_page, "Distribution && Valuation")
         # Customers & Vendors sits in Rent Roll & Operations, following its company
         self.cv_page = pages["Customers && Vendors"]
         after = next(i for i in range(self.ops_page.sub.count()) if self.ops_page.sub.tabText(i) == "Operating Costs")
@@ -2854,7 +2854,7 @@ class AssetManagementView(QWidget):
                 combo.setCurrentIndex(i)
         perfs = self.summary.performances if self.summary else []
         page_for = {"financing": self._fin_widget(), "cap_table": self._fin_widget(), "capex": self.capex_page,
-                    "distributions": self.dist_page, "folder": self.folder_page,
+                    "distributions": self.dist_page, "valuation": self.dist_page, "folder": self.folder_page,
                     "projections": self._tab_named("Projections")}
         sub_for = {"rent_roll": "Rent Roll", "op_costs": "Operating Costs", "cv": "Customers && Vendors",
                    "pm_reports": "Manager Reports"}

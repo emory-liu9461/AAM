@@ -97,3 +97,37 @@ def test_go_to_every_place_and_address_in_edit_holding(app, tmp_path):
 
     assert not any(b.text() == "Details…" for b in v.dash_page.findChildren(QPushButton))
     v.close()
+
+
+def test_valuation_lives_on_distribution_and_valuation(app, tmp_path):
+    from PySide6.QtCore import QUrl
+    from PySide6.QtWidgets import QPushButton
+
+    from am_accounting.gui.asset_mgmt import AssetManagementView
+
+    pf = pfm.Portfolio(tmp_path / "portfolio.ampf")
+    h = pfm.Holding("Saguenay", "Real estate")
+    pf.save_holding(h)
+    pf.close()
+    v = AssetManagementView(str(tmp_path / "portfolio.ampf"), lambda: [])
+    v.refresh()
+    assert not any(b.text() == "Add Valuation…" for b in v.dash_page.findChildren(QPushButton))   # no inputs
+    assert "Distribution && Valuation" in [v.tabs.tabText(i) for i in range(v.tabs.count())]
+    v.dash_page.fill_pick(v.summary.performances, h.id)
+    v.dash_page._go(QUrl("go:valuation"))                    # the Dashboard's Current value, clicked
+    assert v.tabs.currentWidget() is v.dist_page
+
+    page = v.dist_page
+    page.fill_pick(v.summary.performances, h.id)
+    page.fill()
+    assert page.valuations.rowCount() == 0
+    v.pf.add_valuation(h.id, pfm.Valuation("2026-06-30", 800_000_00, company_value_cents=5_600_000_00,
+                                            debt_cents=4_800_000_00))
+    v.refresh()
+    page.fill_pick(v.summary.performances, h.id)
+    page.fill()
+    assert page.valuations.rowCount() == 1 and page.valuations.item(0, 1).text() == "$5,600,000.00"
+    assert "$5,600,000.00" in page.value_line.text()
+    page.valuations.selectRow(0)
+    assert page.delete_valuation(ask=False) and v.pf.valuations(h.id) == []
+    v.close()

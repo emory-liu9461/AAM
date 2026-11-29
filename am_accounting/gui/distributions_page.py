@@ -5,16 +5,18 @@ from __future__ import annotations
 
 from datetime import date
 
-from PySide6.QtCore import QDate
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
                                QTableWidget, QTableWidgetItem, QVBoxLayout)
 
 from .. import distributions as ds
+from .. import portfolio as pfm
 from ..money import fmt_money
 from .common import ALIGN_RIGHT, MUTED, NEGATIVE, POSITIVE, confirm, error
 from .operations_tab import _CompanyPage
 
+VAL_COLS = ["Date", "Company value", "Debt", "Equity value (100%)", "Method", "Note"]
 PLAN_COLS = ["Date", "Amount (100%)", "Our share", "Cash before", "Cash after", "Status", "Note"]
 
 
@@ -142,6 +144,30 @@ class DistributionsPage(_CompanyPage):
         self.history.setMaximumHeight(80)
         hl.addWidget(self.history)
         lay.addWidget(hbox)
+        # the company's value: entered here (the Dashboard only shows it)
+        vbox = QGroupBox("Valuation — what the company is worth (the Dashboard's Value comes from here)")
+        vl = QVBoxLayout(vbox)
+        vh = QHBoxLayout()
+        self.value_line = QLabel()
+        self.value_line.setTextFormat(Qt.TextFormat.RichText)
+        self.value_line.setWordWrap(True)
+        vh.addWidget(self.value_line, 1)
+        for text, slot, tip in (("Add Valuation…", self.add_valuation, "An appraisal, broker opinion or estimate"),
+                                ("Delete Valuation", self.delete_valuation, "Remove the selected valuation")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda *_, s_=slot: s_())
+            vh.addWidget(b)
+        vl.addLayout(vh)
+        self.valuations = QTableWidget(0, len(VAL_COLS))
+        self.valuations.setHorizontalHeaderLabels(VAL_COLS)
+        self.valuations.verticalHeader().hide()
+        self.valuations.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.valuations.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.valuations.horizontalHeader().setSectionResizeMode(len(VAL_COLS) - 1, QHeaderView.ResizeMode.Stretch)
+        self.valuations.setMaximumHeight(150)
+        vl.addWidget(self.valuations)
+        lay.addWidget(vbox)
         self.note = QLabel()
         self.note.setObjectName("hint")
         self.note.setWordWrap(True)
@@ -214,6 +240,54 @@ class DistributionsPage(_CompanyPage):
                           "distributions planned up to it. Mark one paid and it's recorded on the holding at our "
                           f"share ({h.ownership_pct:g}%) — in the portfolio's returns and your personal income.")
         self._show_split()
+        self._fill_valuations(p)
+
+    def _fill_valuations(self, p) -> None:
+        h = p.holding
+        vals = self.pf.valuations(h.id)
+        t = self.valuations
+        t.setRowCount(len(vals))
+        self._vals = list(reversed(vals))                 # newest first
+        for r, v in enumerate(self._vals):
+            cv, debt, eq, _from_loans = pfm.valuation_figures(self.pf, h, v)
+            vals_ = [v.date, fmt_money(cv) if cv is not None else "—", fmt_money(debt) if debt else "—",
+                     fmt_money(eq), v.method, v.note]
+            for c, x in enumerate(vals_):
+                it = QTableWidgetItem(x)
+                if c in (1, 2, 3):
+                    it.setTextAlignment(ALIGN_RIGHT)
+                t.setItem(r, c, it)
+        t.resizeColumnsToContents()
+        t.horizontalHeader().setSectionResizeMode(len(VAL_COLS) - 1, QHeaderView.ResizeMode.Stretch)
+        cv = fmt_money(p.company_value) if p.company_value is not None else "no value yet"
+        self.value_line.setText(
+            f"Value <b>{cv}</b> · debt <b>{fmt_money(p.debt)}</b> (Financing & Cap Table) · equity "
+            f"<b>{fmt_money(p.value_100) if p.value_100 is not None else '—'}</b> · our NAV ({h.ownership_pct:g}%) "
+            f"<b>{fmt_money(p.nav)}</b>" + (f" — {p.value_method}, {p.value_date}" if p.value_date else ""))
+
+    def add_valuation(self, *, run=None) -> bool:
+        from .asset_mgmt import ValuationDialog
+
+        p = self.perf()
+        if p is None:
+            return False
+        dlg = ValuationDialog(self.pf, p.holding, self)
+        if not (run(dlg) if run is not None else dlg.exec()):
+            return False
+        self.view.refresh() if hasattr(self.view, "refresh") else self.fill()
+        return True
+
+    def delete_valuation(self, *, ask: bool = True) -> bool:
+        r = self.valuations.currentRow()
+        vals = getattr(self, "_vals", [])
+        if not (0 <= r < len(vals)):
+            return False
+        v = vals[r]
+        if ask and not confirm(self, "Delete valuation", f"Delete the {v.date} valuation?"):
+            return False
+        self.pf.delete_valuation(v.id)
+        self.view.refresh() if hasattr(self.view, "refresh") else self.fill()
+        return True
 
     def _reserve_fields(self) -> None:
         kind = self.reserve_kind.currentData()
