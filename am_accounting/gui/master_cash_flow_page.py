@@ -49,9 +49,20 @@ class MasterCashFlowPage(QWidget):
         bar.addWidget(self.potential)
         bar.addStretch(1)
         lay.addLayout(bar)
-        self.head = QLabel()
+        # the headline figures, large, in a bar like the Portfolio Summary's
+        from .asset_mgmt import Card
+
+        cards = QHBoxLayout()
+        self.cards = {k: Card(t) for k, t in (("now", "Cash now"), ("net", "Net cash flow — next 12 months"),
+                                              ("end", "Cash in 12 months"), ("low", "Lowest cash"),
+                                              ("past", "Past months — net"))}
+        for c in self.cards.values():
+            cards.addWidget(c)
+        lay.addLayout(cards)
+        self.head = QLabel()                    # (the same in words, for reading out / copying)
         self.head.setTextFormat(Qt.TextFormat.RichText)
         self.head.setWordWrap(True)
+        self.head.hide()
         lay.addWidget(self.head)
         self.table = QTableWidget()
         self.table.verticalHeader().hide()
@@ -156,6 +167,17 @@ class MasterCashFlowPage(QWidget):
         low = min(ahead) if ahead else 0
         when = d.labels[k + ahead.index(low)] if ahead else ""
         past = (f" · the past {k - 1} months and this one: net <b>{fmt_money(sum(d.net[:k]))}</b>" if k else "")
+        net12, end = sum(d.net[k:]), d.cash_end[-1] if d.cash_end else 0
+        self.cards["now"].set(fmt_money(d.cash_start), f"businesses {fmt_money(d.cash_start_business)} · personal "
+                                                       f"{fmt_money(d.cash_start_personal)}")
+        self.cards["net"].set(fmt_money(net12), f"in {fmt_money(sum(d.cash_in[k:]))} · out "
+                                                f"{fmt_money(-sum(d.cash_out[k:]))}",
+                              NEGATIVE if net12 < 0 else POSITIVE)
+        self.cards["end"].set(fmt_money(end), d.labels[-1] if d.labels else "", NEGATIVE if end < 0 else None)
+        self.cards["low"].set(fmt_money(low), when, NEGATIVE if low < 0 else None)
+        self.cards["past"].set(fmt_money(sum(d.net[:k])) if k else "—",
+                               f"the past {k - 1} months and this one" if k else "Past months: None",
+                               (NEGATIVE if sum(d.net[:k]) < 0 else None) if k else None)
         self.head.setText(
             f"<b>Next 12 months</b> — cash now <b>{fmt_money(d.cash_start)}</b> (businesses "
             f"{fmt_money(d.cash_start_business)}, personal {fmt_money(d.cash_start_personal)}) · net cash flow "
