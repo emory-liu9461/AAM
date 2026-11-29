@@ -112,6 +112,8 @@ class MasterCashFlowPage(QWidget):
                  ("line", "    Spending", [-x for x in d.personal_spend], ""),
                  ("total", "Personal cash flow", d.personal_net, ""),
                  ("head", "EVERYTHING"),
+                 ("in", "Cash coming in", d.cash_in, ""),
+                 ("out", "Cash going out", d.cash_out, ""),
                  ("total", "Net cash flow", d.net, ""),
                  ("cash", "Cash at the end of the month", d.cash_end, ""),
                  ("memo", "Memo: distributions to you (budgeted; already in the businesses' cash)", d.distributions,
@@ -141,6 +143,8 @@ class MasterCashFlowPage(QWidget):
                 cell.setFont(cf)
                 if v is not None and v < 0:
                     cell.setForeground(NEGATIVE)
+                elif kind == "in" and v:
+                    cell.setForeground(POSITIVE)
                 elif kind == "memo":
                     cell.setForeground(MUTED)
                 if c < k or (k and c == len(vals)):     # actual months (and their total): shaded

@@ -30,6 +30,7 @@ class Business:
     share: float                          # our ownership (0–1)
     by_month: list[int] = field(default_factory=list)   # at our share
     basis: str = ""                       # "projections" / "last 12 months" / "no books"
+    cash_in: list[int] = field(default_factory=list)    # the money coming in each month (at our share)
 
     @property
     def total(self) -> int:
@@ -107,6 +108,24 @@ class MasterCashFlow:
                                                            self.planned_total, self.potential_total)]
 
     @property
+    def cash_in(self) -> list[int]:
+        """The money coming in each month: the businesses' (revenue; deposits for past months), your income, and
+        anything else coming in (deals once closed, items you added)."""
+        out = []
+        counted_pot = [d for d in self.potential if d.firm or self.with_potential]
+        for i in range(len(self.months)):
+            v = sum(b.cash_in[i] if i < len(b.cash_in) else max(b.by_month[i], 0) for b in self.businesses)
+            v += self.personal_income[i]
+            v += sum(max(r.by_month[i], 0) for r in self.deals + self.planned + counted_pot)
+            out.append(v)
+        return out
+
+    @property
+    def cash_out(self) -> list[int]:
+        """The money going out each month (shown negative): everything coming in less the net."""
+        return [n - c for n, c in zip(self.net, self.cash_in)]
+
+    @property
     def cash_start(self) -> int:
         return self.cash_start_business + self.cash_start_personal
 
@@ -143,13 +162,16 @@ def _business(pf, p: pfm.Performance, months: list[tuple[int, int]]) -> Business
         x = proj.get(y)
         if x is not None:
             yearly = x.revenue - x.opex - x.nonop - x.capex + x.fin_in - x.fin_out
+            coming_in = x.revenue + x.fin_in
             bases.add("projections")
         elif ltm is not None:
             yearly = ltm
+            coming_in = p.financials.revenue_ltm if p.has_books else 0
             bases.add("last 12 months")
         else:
-            yearly = 0
+            yearly = coming_in = 0
         b.by_month.append(round(yearly * share / 12))
+        b.cash_in.append(round(coming_in * share / 12))
     b.basis = " + ".join(sorted(bases)) or "no books"
     return b
 
@@ -163,8 +185,9 @@ def past_months(today: date, n: int) -> list[tuple[int, int]]:
     return out
 
 
-def _bank_by_month(path: str, hist: list[tuple[int, int]]) -> dict[tuple[int, int], int]:
-    """The change in a company's bank accounts each month (100%), from its books."""
+def _bank_by_month(path: str, hist: list[tuple[int, int]], deposits: dict | None = None
+                   ) -> dict[tuple[int, int], int]:
+    """The change in a company's bank accounts each month (100%), from its books; ``deposits`` gets what came in."""
     import sqlite3
     from pathlib import Path
 
@@ -181,6 +204,8 @@ def _bank_by_month(path: str, hist: list[tuple[int, int]]) -> dict[tuple[int, in
                     "AND e.date BETWEEN ? AND ?", (lo, hi)):
                 k = (int(d[:4]), int(d[5:7]))
                 out[k] = out.get(k, 0) + net
+                if deposits is not None and net > 0:
+                    deposits[k] = deposits.get(k, 0) + net
         finally:
             conn.close()
     except sqlite3.Error:
@@ -195,9 +220,10 @@ def _actuals(pf, active, hist, today):
 
     biz = []
     for p in active:
-        by = _bank_by_month(p.holding.company_path, hist)
+        dep: dict = {}
+        by = _bank_by_month(p.holding.company_path, hist, dep)
         share = p.holding.ownership_pct / 100
-        biz.append([round(by.get(k, 0) * share) for k in hist])
+        biz.append(([round(by.get(k, 0) * share) for k in hist], [round(dep.get(k, 0) * share) for k in hist]))
     inc, spend, dist = [], [], []
     years = {}
     for y, m in hist:
@@ -302,8 +328,9 @@ def build(pf, performances: list[pfm.Performance] | None = None, today: date | N
                               planned=planned, potential=potential, with_potential=with_potential)
     hist = past_months(today, past)
     a_biz, a_inc, a_spend, a_dist, a_deals = _actuals(pf, active, hist, today)
-    for b, row in zip(businesses, a_biz):
+    for b, (row, came_in) in zip(businesses, a_biz):
         b.by_month = row + b.by_month
+        b.cash_in = came_in + b.cash_in
     for d in deals:
         stage, row = a_deals.pop(d.name, (d.stage, [0] * len(hist)))
         d.by_month = row + d.by_month

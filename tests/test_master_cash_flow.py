@@ -170,3 +170,32 @@ def test_firm_deals_always_count(app, tmp_path):
         by["Waived Early"].by_month[2]                                            # conditional one left out
     assert any(x.name == "Waived Early" for x in off.deals)                    # its cash to close too
     pf.close()
+
+
+def test_cash_coming_in_and_going_out(app, tmp_path):
+    from am_accounting import coming_up as cu
+
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    h = pfm.Holding("Maple Court", "Real estate", ownership_pct=50)
+    pf.save_holding(h)
+    pfm.save_projections(pf, h.id, [pfm.Projection(2027, revenue=1_200_000_00, opex=600_000_00, nonop=120_000_00,
+                                                   capex=120_000_00)])
+    lines = pfi.budget_lines(pf, 2027)
+    for ln in lines:
+        ln.budget = {"Salary / employment": 6_000_00, "Groceries": 1_000_00}.get(ln.category, 0)
+    pfi.save_budget_lines(pf, lines, 2027)
+    cu.add(pf, cu.Item("2027-02-10", "Sale of a lot", "Maple Court", 40_000_00))
+    m = mcf.build(pf, performances=[pfm.performance(pf, h, date(2026, 12, 15))], today=date(2026, 12, 15))
+    jan, feb = 0, 1
+    assert m.cash_in[jan] == 50_000_00 + 6_000_00                  # revenue at our 50% ÷ 12 + your salary
+    assert m.cash_in[feb] == 50_000_00 + 6_000_00 + 40_000_00      # and the sale coming in
+    assert m.cash_out[jan] == m.net[jan] - m.cash_in[jan]
+    assert m.cash_out[jan] == -(25_000_00 + 5_000_00 + 5_000_00 + 1_000_00)   # costs at 50% ÷ 12, groceries
+
+    from am_accounting.gui.master_cash_flow_page import MasterCashFlowPage
+
+    page = MasterCashFlowPage(pf, lambda: [pfm.performance(pf, h, date.today())])
+    page.past.setCurrentIndex(0)
+    labels = [page.table.item(r, 0).text() for r in range(page.table.rowCount())]
+    assert labels.index("Cash coming in") < labels.index("Cash going out") < labels.index("Net cash flow")
+    pf.close()
