@@ -399,3 +399,39 @@ def test_company_headings_follow_the_companies(app):
         "Alder Court Ltd", "Birch Lane Ltd", "Portfolio (our share)"]
     fit_name_columns(t)                                   # and again (wrapped headings keep their full names)
     assert t.horizontalHeaderItem(2).toolTip() == "Birch Lane Ltd"
+
+
+def test_company_boxes_one_width_and_locked(app):
+    from PySide6.QtWidgets import QTableWidgetItem
+
+    from am_accounting.gui.asset_mgmt import _table, company_columns
+    from am_accounting.gui.frozen import with_pinned_total
+
+    names = ["", "1001124102 Ontario Inc.", "286-286 Saguenay Investment Limited",
+             "331-339 High Park Investment Limited With A Much Longer Name", "Portfolio (our share)"]
+    t = _table(names)
+    box = with_pinned_total(t)
+    t.setRowCount(3)
+    for r in range(3):
+        for c in range(len(names)):
+            t.setItem(r, c, QTableWidgetItem("Value" if c == 0 else f"${(c + 1) * 123456:,}.00"))
+
+    def widths():
+        return [t.columnWidth(c) for c in range(1, len(names) - 1)] + [t._pinned.columnWidth(len(names) - 1)]
+
+    company_columns(t)
+    box.resize(1600, 400)
+    box.show()
+    app.processEvents()
+    assert len(set(widths())) == 1
+    w = widths()[0]
+    t.setColumnWidth(2, w + 90)                 # something tries to stretch one: it snaps back
+    box.resize(900, 400)
+    app.processEvents()
+    assert set(widths()) == {w}
+    from PySide6.QtWidgets import QHeaderView
+    assert t.horizontalHeader().sectionResizeMode(2) == QHeaderView.ResizeMode.Fixed
+    company_columns(t)                          # filled again (the last company was hidden behind the pin)
+    app.processEvents()
+    assert set(widths()) == {w}
+    box.close()

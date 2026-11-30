@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QRectF, Qt, Signal
+from PySide6.QtCore import QDate, QEvent, QObject, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
@@ -2157,6 +2157,37 @@ class ColumnBoxes(QStyledItemDelegate):
         painter.restore()
 
 
+def _equalize(t: QTableWidget) -> None:
+    """Every company column (all but the labels) at the one width, fixed so nothing can stretch or squeeze it."""
+    w = getattr(t, "_equal_width", 0)
+    if not w:
+        return
+    head = t.horizontalHeader()
+    head.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+    for c in range(1, t.columnCount()):
+        head.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
+        if t.isColumnHidden(c):
+            t.setColumnHidden(c, False)
+            t.setColumnWidth(c, w)
+            t.setColumnHidden(c, True)
+        elif t.columnWidth(c) != w:
+            t.setColumnWidth(c, w)
+    pinned = getattr(t, "_pinned", None)
+    if pinned is not None and pinned.isVisible():
+        last = t.columnCount() - 1
+        if pinned.columnWidth(last) != w:
+            pinned.setColumnWidth(last, w)
+            pinned.setFixedWidth(w + 2)
+
+
+class _EqualWatch(QObject):
+    def eventFilter(self, obj, ev) -> bool:
+        if ev.type() in (QEvent.Type.Show, QEvent.Type.Polish, QEvent.Type.StyleChange, QEvent.Type.FontChange,
+                         QEvent.Type.Resize):
+            _equalize(obj)
+        return False
+
+
 def company_columns(t: QTableWidget) -> None:
     """A table with one column per company (and the portfolio): each title on one line, the columns lined up at the
     left with room between them, a thin box around each, and the table as tall as its rows (the page scrolls)."""
@@ -2169,11 +2200,15 @@ def company_columns(t: QTableWidget) -> None:
         hi = t.horizontalHeaderItem(c)
         if hi is not None:
             hi.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    for c in range(t.columnCount()):             # measured with every column shown (a hidden one has no width)
+        t.setColumnHidden(c, False)
     fit_name_columns(t, min_width=140, max_lines=1, pad=56)
-    if t.columnCount() > 1:                      # every company's box the same width (the widest)
-        widest = max(t.columnWidth(c) for c in range(1, t.columnCount()))
-        for c in range(1, t.columnCount()):
-            t.setColumnWidth(c, widest)
+    if t.columnCount() > 1:                      # every company's box the same width (the widest), locked
+        t._equal_width = max(t.columnWidth(c) for c in range(1, t.columnCount()))
+        _equalize(t)
+        if not getattr(t, "_equal_watch", False):   # kept equal when the window is shown or restyled
+            t._equal_watch = True
+            t.installEventFilter(_EqualWatch(t))
     if not isinstance(t.itemDelegate(), ColumnBoxes):
         t.setItemDelegate(ColumnBoxes(t))
         t.setShowGrid(False)

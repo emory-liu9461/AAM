@@ -127,7 +127,7 @@ class PinnedLast(QTableView):
         self.setItemDelegate(t.itemDelegate())
         self.setShowGrid(t.showGrid())
         t.setColumnHidden(last, False)                # measured while shown (a hidden column has no width)
-        width = max(t.columnWidth(last), 160)
+        width = getattr(t, "_equal_width", 0) or max(t.columnWidth(last), 160)   # the same as the companies'
         for c in range(n):
             t.setColumnHidden(c, c == last)
             self.setColumnHidden(c, c != last)
