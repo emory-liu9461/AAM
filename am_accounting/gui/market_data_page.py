@@ -1,7 +1,7 @@
-"""Market Data (a section at the top, beside Portfolio Summary): a dashboard of GTA housing prices, GTA rents and
-Canadian interest rates — each with its latest figure, the change on the period before and on a year ago, and a
-chart — and the figures behind it (see market_data.py). It updates itself from the public sources daily or weekly,
-off the main thread, and works offline from what it pulled last."""
+"""Market Data (a section at the top, beside Deal Pipeline): a dashboard of GTA housing prices, GTA rents, interest
+rates and bond yields, the economy and markets — each with its latest figure, the change on the period before and on
+a year ago, and a chart — and the figures behind it (see market_data.py). It updates itself from the public sources
+daily or weekly, off the main thread, and works offline from what it pulled last."""
 
 from __future__ import annotations
 
@@ -18,9 +18,10 @@ from .common import MUTED, NEGATIVE, POSITIVE, confirm, error, info
 AUTO = True            # check for new figures by itself (turned off in the tests)
 CHECK_EVERY_MS = 60 * 60 * 1000
 PER_ROW = 4
-HEADLINE = [("trreb_avg", "GTA average price"), ("trreb_benchmark", "GTA benchmark price"),
-            ("rent_1br", "Toronto 1-bed asking rent"), ("boc_policy", "BoC policy rate"),
-            ("goc_5y", "5-year bond yield"), ("mortgage_5y", "5-year mortgage")]
+HEADLINE = [("trreb_avg", "GTA average price"), ("rent_1br", "Toronto 1-bed asking rent"),
+            ("boc_policy", "BoC policy rate"), ("goc_5y", "5-year bond yield"),
+            ("unemp_toronto", "Toronto unemployment"), ("cpi_canada", "Inflation (Canada)"),
+            ("wti", "Oil (WTI)"), ("sp500", "S&P 500")]
 
 
 # ---- updating in the background ----
@@ -66,7 +67,7 @@ class MarketChart(QWidget):
         vals = [x.value for x in self.pts]
         hi, lo = max(vals), min(vals)
         pad = (hi - lo) * 0.1 or abs(hi) * 0.05 or 1
-        hi, lo = hi + pad, lo - pad
+        hi, lo = hi + pad, (max(lo - pad, 0) if lo >= 0 else lo - pad)    # no axis below zero for a positive series
         f = p.font()
         f.setPointSizeF(f.pointSizeF() * 0.85)
         p.setFont(f)
@@ -147,9 +148,8 @@ class Tile(QFrame):
         s = self.series
         txt = md.fmt_change(s, ch)
         colour = MUTED
-        if ch is not None and abs(ch) >= 0.005:
-            up_good = s.group != md.RATES            # higher rates cost the borrower
-            colour = POSITIVE if (ch > 0) == up_good else NEGATIVE
+        if ch is not None and abs(ch) >= 0.005 and s.good:     # e.g. higher rates cost the borrower
+            colour = POSITIVE if (ch > 0) == (s.good == "up") else NEGATIVE
         return f"<span style='color:{MUTED.name()}'>{label}</span> <b style='color:{colour.name()}'>{txt}</b>"
 
     def fill(self, pf) -> None:
@@ -161,8 +161,7 @@ class Tile(QFrame):
             self.changes.setText("")
         else:
             per = {"M": "month", "Q": "quarter", "Y": "year"}[s.freq]
-            self.when.setText(md.period_label(lt.period) + (f" (as of {lt.as_of})" if s.group == md.RATES and lt.as_of
-                                                           else ""))
+            self.when.setText(md.period_label(lt.period) + (f" (as of {lt.as_of})" if s.daily and lt.as_of else ""))
             parts = [self._change_html(f"vs last {per}", lt.change(lt.previous))]
             if s.freq != "Y":
                 parts.append(self._change_html("vs a year ago", lt.change(lt.year_ago)))
@@ -256,7 +255,7 @@ class MarketDataPage(QWidget):
         bar.addWidget(self.freq)
         self.update_btn = QPushButton("Update Now")
         self.update_btn.setObjectName("primary")
-        self.update_btn.setToolTip("Pull the latest figures from the Bank of Canada and Statistics Canada")
+        self.update_btn.setToolTip("Pull the latest figures from the Bank of Canada, Statistics Canada and FRED")
         self.update_btn.clicked.connect(lambda *_: self.update_now())
         bar.addWidget(self.update_btn)
         enter = QPushButton("Enter TRREB Month…")
@@ -358,9 +357,10 @@ class MarketDataPage(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         dl.addWidget(self.table, 1)
-        note = QLabel("Public data only: the Bank of Canada (interest rates) and Statistics Canada (the new housing "
-                      "price index, asking rents, and CMHC's rents). Nothing about you or your companies is sent. "
-                      "TRREB's GTA resale figures are entered by hand each month.")
+        note = QLabel("Public data only: the Bank of Canada (interest rates, bond yields, the dollar), Statistics "
+                      "Canada (housing prices, rents, housing starts, unemployment, inflation, GDP) and FRED, the "
+                      "Federal Reserve Bank of St. Louis (oil, stocks, US yields). Nothing about you or your "
+                      "companies is sent. TRREB's GTA resale figures are entered by hand each month.")
         note.setObjectName("hint")
         note.setWordWrap(True)
         dl.addWidget(note)

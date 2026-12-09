@@ -18,29 +18,50 @@ BOC = {"observations": [
     {"d": "2026-11-02", "V39079": {"v": "2.75"}, "V80691311": {"v": "4.95"}},
     {"d": "2026-11-27", "V39079": {"v": "2.50"}, "V80691311": {"v": "4.70"}, "V80691335": {"v": "6.19"},
      "BD.CDN.5YR.DQ.YLD": {"v": "3.46"}},
-    {"d": "2026-12-08", "V39079": {"v": "2.50"}, "BD.CDN.5YR.DQ.YLD": {"v": "3.48"}},
+    {"d": "2026-12-08", "V39079": {"v": "2.50"}, "BD.CDN.5YR.DQ.YLD": {"v": "3.48"}, "BD.CDN.2YR.DQ.YLD": {"v": "3.35"},
+     "BD.CDN.10YR.DQ.YLD": {"v": "3.71"}, "BD.CDN.LONG.DQ.YLD": {"v": "4.10"}, "FXUSDCAD": {"v": "1.4256"}},
 ]}
+
+
+MONTHLY = {14100287: 6.5, 14100460: 7.5, 34100156: 22.0, 36100434: 2_380_000.0}   # value; CPI below
 
 
 def _statcan(body):
     out = []
     for req in json.loads(body):
         pid, coord = req["productId"], req["coordinate"]
+        scale = 0
         if pid == 18100205:
             pts = [("2025-10-01", 110.0), ("2026-09-01", 105.0), ("2026-10-01", 104.7)]
         elif pid == 46100092:
             pts = [("2025-04-01", 2200.0), ("2026-01-01", 2110.0), ("2026-04-01", 2090.0)]
-        else:
+        elif pid == 34100133:
             pts = [("2024-01-01", 1979.0), ("2025-01-01", 2056.0)]
+        elif pid == 18100004:                    # CPI: 2025-10 165.3 … 2026-10 170.4
+            pts = [("2025-09-01", 164.9), ("2025-10-01", 165.3), ("2026-09-01", 170.0), ("2026-10-01", 170.4)]
+        else:
+            scale = {34100156: 3, 36100434: 6}.get(pid, 0)
+            pts = [("2026-09-01", MONTHLY[pid] - 0.1), ("2026-10-01", MONTHLY[pid])]
         out.append({"status": "SUCCESS", "object": {"productId": pid, "coordinate": coord.replace(".0", "", 3),
-                                                     "vectorDataPoint": [{"refPer": r, "value": v} for r, v in pts]}})
+                                                     "vectorDataPoint": [{"refPer": r, "value": v,
+                                                                          "scalarFactorCode": scale}
+                                                                         for r, v in pts]}})
     return out
+
+
+FRED = {"SP500": [("2025-12-31", "6800.5"), ("2026-11-27", "7344.7"), ("2026-12-08", "7257.08")],
+        "DCOILWTICO": [("2026-11-27", "83.44"), ("2026-11-30", "82.77"), ("2026-12-01", "86.72"), ("2026-12-02", "")],
+        "DCOILBRENTEU": [("2026-12-01", "98.28")], "DGS10": [("2026-12-07", "5.01")],
+        "SPASTT01CAM661N": [("2026-10-01", "249.6663")]}
 
 
 def fake_get(url, body=None):
     if "bankofcanada" in url:
         assert "start_date=" in url and "V39079" in url
         return BOC
+    if "fred.stlouisfed.org" in url:
+        sid = url.split("id=")[1].split("&")[0]
+        return f"observation_date,{sid}\n" + "\n".join(f"{d},{v}" for d, v in FRED[sid])
     assert "statcan" in url
     return _statcan(body)
 
@@ -59,6 +80,19 @@ def test_parse_and_store(tmp_path):
     assert rent.period == "2026-Q2" and rent.previous == 2110 and rent.year_ago == 2200
     assert md.fmt_change(rent.series, rent.change(rent.year_ago)) == "−5.0%"
     assert md.latest(pf, "cmhc_2br").period == "2025"
+    infl = md.latest(pf, "cpi_canada")
+    assert (infl.period, infl.value) == ("2026-10", 3.09) and md.fmt_value(infl.series, infl.value) == "3.1%"
+    assert md.points(pf, "cpi_canada")[0].period == "2026-09"              # the CPI a year before is needed
+    starts = md.latest(pf, "starts_toronto")
+    assert starts.value == 22_000 and md.fmt_value(starts.series, starts.value) == "22,000"   # given in thousands
+    assert md.fmt_value(md.BY_KEY["gdp_canada"], md.latest(pf, "gdp_canada").value) == "$2.38T"
+    wti = md.points(pf, "wti")
+    assert [(p.period, p.value, p.as_of) for p in wti] == [("2026-11", 82.77, "2026-11-30"),
+                                                           ("2026-12", 86.72, "2026-12-01")]   # blank days skipped
+    sp = md.latest(pf, "sp500")
+    assert sp.previous == 7344.7 and sp.year_ago == 6800.5                 # Dec 2025 a year before
+    assert md.fmt_value(md.BY_KEY["usdcad"], 1.4256) == "C$1.4256" and md.fmt_value(wti and md.BY_KEY["wti"],
+                                                                                         86.72) == "US$86.72"
     nh = md.latest(pf, "nhpi_toronto")
     assert nh.period == "2026-10" and nh.year_ago == 110.0
     assert md.period_label("2026-10") == "Oct 2026" and md.period_label("2026-Q2") == "Q2 2026"
@@ -73,11 +107,31 @@ def test_a_source_down_keeps_what_was_there(tmp_path):
     def down(url, body=None):
         if "bankofcanada" in url:
             raise OSError("no connection")
-        return _statcan(body)
+        return fake_get(url, body)
 
     n, problems = md.refresh(pf, get=down)
     assert problems == ["Bank of Canada: no connection"]
     assert md.latest(pf, "prime").value == 4.70
+    tries = []
+
+    def busy_once(url, body=None):                 # FRED now and then answers with a busy page: tried again
+        if "fred" in url:
+            tries.append(url)
+            if len(tries) == 1:
+                return "<html>busy</html>"
+        return fake_get(url, body)
+
+    n, problems = md.refresh(pf, get=busy_once)
+    assert not problems and len(tries) == len([s for s in md.SERIES if s.fetch and s.fetch[0] == "fred"]) + 1
+
+    def fred_down(url, body=None):
+        if "fred" in url:
+            raise OSError("timed out")
+        return fake_get(url, body)
+
+    n, problems = md.refresh(pf, get=fred_down)
+    assert problems == ["FRED: couldn't reach it (timed out)"]           # one try (and once more), not each series
+    assert md.latest(pf, "wti").value == 86.72                          # the figures pulled last stay
 
 
 def test_how_often(tmp_path):
@@ -127,6 +181,11 @@ def test_market_data_page(app, tmp_path, monkeypatch):
     page._fetched((got, problems))                            # as the background job hands it back
     assert page.tiles["prime"].value.text() == "4.70%"
     assert "−25 bps" in page.tiles["boc_policy"].changes.text()  # vs a year ago (Nov 2025: no Dec)
+    assert page.heads["wti"][0].text() == "US$86.72" and page.heads["cpi_canada"][0].text() == "3.1%"
+    assert "#6b7380" in page.tiles["wti"].changes.text().split("vs last month")[1][:60]   # oil: neither good nor bad
+    assert "#b3261e" in page.tiles["unemp_toronto"].changes.text()          # unemployment up: bad news
+    assert "+0.1 pts" in page.tiles["unemp_toronto"].changes.text()          # points, not basis points
+    assert "as of" in page.tiles["wti"].when.text() and "as of" not in page.tiles["canada_shares"].when.text()
     assert page.tiles["rent_2br"].value.text() == "$2,090" and "Q2 2026" in page.tiles["rent_2br"].when.text()
     assert "Up to date" in page.status.text()
     page._fetched(({}, ["Bank of Canada: timed out"]))

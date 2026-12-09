@@ -1,14 +1,18 @@
 """Market data (the Market Data section at the top): the figures that move real estate — GTA housing prices, GTA
-rents and Canadian interest rates — pulled from public sources now and then, and kept in the portfolio file so the
-dashboard works offline.
+rents, interest rates and bond yields, the economy (unemployment, inflation, GDP) and markets (stocks, oil, the
+dollar) — pulled from public sources now and then, and kept in the portfolio file so the dashboard works offline.
 
 Where each comes from (public data only; nothing about you or your companies is sent — just a request for the
 series):
 
 * **Bank of Canada** (Valet API, www.bankofcanada.ca/valet) — the policy (overnight) rate, the prime rate, the
-  5-year conventional mortgage rate and the 5-year Government of Canada bond yield (what fixed mortgages price off).
+  5-year conventional mortgage rate, Government of Canada bond yields (2, 5, 10 years and long) and the US dollar in
+  Canadian dollars.
 * **Statistics Canada** (Web Data Service, www150.statcan.gc.ca) — the New Housing Price Index for Toronto (monthly),
-  average asking rents in the Toronto CMA (quarterly) and CMHC's average rents for Toronto (October survey, yearly).
+  average asking rents in the Toronto CMA (quarterly), CMHC's average rents and housing starts for Toronto, the
+  unemployment rate (Canada, Ontario, Toronto), inflation (CPI, Canada and Toronto) and real GDP.
+* **FRED** (Federal Reserve Bank of St. Louis, fred.stlouisfed.org) — oil (WTI and Brent), the S&P 500, the US 10-year
+  Treasury yield and the OECD index of Canadian share prices (Statistics Canada stopped publishing its TSX table).
 * **TRREB** — the GTA resale average and benchmark price, sales and new listings. TRREB doesn't offer them as a data
   feed, so they're entered each month from its Market Watch (or imported from a CSV).
 
@@ -27,11 +31,13 @@ from pathlib import Path
 
 BOC_URL = "https://www.bankofcanada.ca/valet/observations/{ids}/json?start_date={start}"
 STATCAN_URL = "https://www150.statcan.gc.ca/t1/wds/rest/getDataFromCubePidCoordAndLatestNPeriods"
+FRED_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={id}&cosd={start}"
 TRREB_URL = "https://trreb.ca/market-data/market-watch/"
 TIMEOUT = 25
 
-HOUSING, RENTS, RATES = "GTA housing prices", "GTA rents", "Canadian interest rates"
-GROUPS = [HOUSING, RENTS, RATES]
+HOUSING, RENTS, RATES = "GTA housing prices", "GTA rents", "Interest rates & bond yields"
+ECONOMY, MARKETS = "Economy", "Markets & commodities"
+GROUPS = [HOUSING, RENTS, RATES, ECONOMY, MARKETS]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS market_points (
@@ -50,15 +56,24 @@ class Series:
     key: str
     label: str
     group: str
-    unit: str                 # "%", "$", "index", "count"
+    unit: str                 # "%", "$", "$T" (trillions), "US$", "C$", "index", "count"
     freq: str                 # "M", "Q", "Y"
     source: str
-    fetch: tuple = ()         # ("boc", series id) / ("statcan", product id, coordinate) / () entered by hand
+    fetch: tuple = ()         # ("boc", id) / ("statcan", product id, coordinate) / ("fred", id) / () entered by hand
     note: str = ""
+    good: str = "up"          # which way is good news (the colour of a change): "up", "down" or "" (neither)
+    yoy: bool = False         # shown as the change on a year before, in % (inflation from the CPI)
+    decimals: int = 2         # for a % (unemployment and inflation: 1, as Statistics Canada gives them)
+    scale: float = 1.0        # multiplied in when pulled, after Statistics Canada's own scale (GDP: → trillions)
 
     @property
     def manual(self) -> bool:
         return not self.fetch
+
+    @property
+    def daily(self) -> bool:
+        """Read daily (or weekly): each month keeps its latest reading."""
+        return bool(self.fetch) and self.fetch[0] in ("boc", "fred") and "monthly" not in self.fetch
 
 
 SERIES: list[Series] = [
@@ -70,6 +85,8 @@ SERIES: list[Series] = [
     Series("trreb_listings", "GTA new listings", HOUSING, "count", "M", "TRREB"),
     Series("nhpi_toronto", "Toronto new housing price index", HOUSING, "index", "M", "Statistics Canada",
            ("statcan", 18100205, "20.1.0.0.0.0.0.0.0.0"), "Total (house and land), December 2016 = 100"),
+    Series("starts_toronto", "Toronto housing starts", HOUSING, "count", "M", "CMHC via Statistics Canada",
+           ("statcan", 34100156, "10.1.0.0.0.0.0.0.0.0"), "All units, seasonally adjusted at annual rates", ""),
     Series("rent_1br", "Toronto asking rent — 1 bedroom", RENTS, "$", "Q", "Statistics Canada",
            ("statcan", 46100092, "27.2.1.0.0.0.0.0.0.0"), "Average asking rent, apartments, Toronto CMA"),
     Series("rent_2br", "Toronto asking rent — 2 bedrooms", RENTS, "$", "Q", "Statistics Canada",
@@ -79,12 +96,49 @@ SERIES: list[Series] = [
     Series("cmhc_2br", "Toronto average rent — 2 bedrooms (CMHC)", RENTS, "$", "Y", "CMHC via Statistics Canada",
            ("statcan", 34100133, "125.4.3.0.0.0.0.0.0.0"), "Purpose-built apartments, October survey (all tenants)"),
     Series("boc_policy", "Bank of Canada policy rate", RATES, "%", "M", "Bank of Canada", ("boc", "V39079"),
-           "Target for the overnight rate"),
-    Series("prime", "Prime rate", RATES, "%", "M", "Bank of Canada", ("boc", "V80691311")),
+           "Target for the overnight rate", good="down"),
+    Series("prime", "Prime rate", RATES, "%", "M", "Bank of Canada", ("boc", "V80691311"), good="down"),
     Series("mortgage_5y", "5-year conventional mortgage rate", RATES, "%", "M", "Bank of Canada",
-           ("boc", "V80691335"), "Posted rate at the chartered banks"),
+           ("boc", "V80691335"), "Posted rate at the chartered banks", good="down"),
+    Series("goc_2y", "2-year Government of Canada bond yield", RATES, "%", "M", "Bank of Canada",
+           ("boc", "BD.CDN.2YR.DQ.YLD"), "Moves with where the policy rate is expected to go", good="down"),
     Series("goc_5y", "5-year Government of Canada bond yield", RATES, "%", "M", "Bank of Canada",
-           ("boc", "BD.CDN.5YR.DQ.YLD"), "What fixed-rate mortgages are priced off"),
+           ("boc", "BD.CDN.5YR.DQ.YLD"), "What fixed-rate mortgages are priced off", good="down"),
+    Series("goc_10y", "10-year Government of Canada bond yield", RATES, "%", "M", "Bank of Canada",
+           ("boc", "BD.CDN.10YR.DQ.YLD"), "Benchmark for commercial and long-term mortgages", good="down"),
+    Series("goc_long", "Long-term Government of Canada bond yield", RATES, "%", "M", "Bank of Canada",
+           ("boc", "BD.CDN.LONG.DQ.YLD"), "Over 10 years (the 30-year benchmark)", good="down"),
+    Series("ust_10y", "US 10-year Treasury yield", RATES, "%", "M", "FRED (US Treasury)", ("fred", "DGS10"),
+           good="down"),
+    Series("unemp_canada", "Unemployment rate — Canada", ECONOMY, "%", "M", "Statistics Canada",
+           ("statcan", 14100287, "1.7.1.1.1.1.0.0.0.0"), "Labour Force Survey, seasonally adjusted", good="down",
+           decimals=1),
+    Series("unemp_ontario", "Unemployment rate — Ontario", ECONOMY, "%", "M", "Statistics Canada",
+           ("statcan", 14100287, "7.7.1.1.1.1.0.0.0.0"), "Labour Force Survey, seasonally adjusted", good="down",
+           decimals=1),
+    Series("unemp_toronto", "Unemployment rate — Toronto", ECONOMY, "%", "M", "Statistics Canada",
+           ("statcan", 14100460, "2.5.1.1.0.0.0.0.0.0"), "Labour Force Survey, Toronto CMA, seasonally adjusted",
+           good="down", decimals=1),
+    Series("cpi_canada", "Inflation — Canada", ECONOMY, "%", "M", "Statistics Canada",
+           ("statcan", 18100004, "2.2.0.0.0.0.0.0.0.0"), "CPI all-items, change on a year before", good="down",
+           yoy=True, decimals=1),
+    Series("cpi_toronto", "Inflation — Toronto", ECONOMY, "%", "M", "Statistics Canada",
+           ("statcan", 18100004, "16.2.0.0.0.0.0.0.0.0"), "CPI all-items, change on a year before", good="down",
+           yoy=True, decimals=1),
+    Series("gdp_canada", "Real GDP — Canada", ECONOMY, "$T", "M", "Statistics Canada",
+           ("statcan", 36100434, "1.1.1.1.0.0.0.0.0.0"), "All industries, chained 2017 dollars, seasonally adjusted "
+           "at annual rates", scale=1e-12),
+    Series("sp500", "S&P 500", MARKETS, "index", "M", "FRED (S&P Dow Jones Indices)", ("fred", "SP500"),
+           "US stocks, the month's latest close"),
+    Series("canada_shares", "Canadian share prices", MARKETS, "index", "M", "FRED (OECD)",
+           ("fred", "SPASTT01CAM661N", "monthly"), "OECD index of Toronto Stock Exchange share prices, 2015 = 100 (monthly "
+           "average)"),
+    Series("wti", "Oil — WTI", MARKETS, "US$", "M", "FRED (US EIA)", ("fred", "DCOILWTICO"),
+           "US$ a barrel, the month's latest price", good=""),
+    Series("brent", "Oil — Brent", MARKETS, "US$", "M", "FRED (US EIA)", ("fred", "DCOILBRENTEU"),
+           "US$ a barrel, the month's latest price", good=""),
+    Series("usdcad", "US dollar in Canadian dollars", MARKETS, "C$", "M", "Bank of Canada", ("boc", "FXUSDCAD"),
+           "Daily exchange rate, the month's latest", good=""),
 ]
 BY_KEY = {s.key: s for s in SERIES}
 YEARS_BACK = 6
@@ -185,7 +239,7 @@ def latest(pf, key: str) -> Latest:
 
     def at(period: str) -> float | None:            # that period, or the closest one before it (a gap in the data)
         before = [p for p in pts if p.period <= period]
-        slack = 1 if s.group == RATES else 0         # rates: the month before if a month had no reading
+        slack = 1 if s.daily else 0                  # daily: the month before if a month had no reading
         return before[-1].value if before and before[-1].period >= _back(period, s.freq, slack) else None
 
     return Latest(s, last.period, last.value, at(_back(last.period, s.freq, 1)),
@@ -204,9 +258,15 @@ def fmt_value(s: Series, v: float | None) -> str:
     if v is None:
         return "—"
     if s.unit == "%":
-        return f"{v:.2f}%"
+        return f"{v:.{s.decimals}f}%"
     if s.unit == "$":
         return f"${v:,.0f}"
+    if s.unit == "$T":
+        return f"${v:,.2f}T"
+    if s.unit == "US$":
+        return f"US${v:,.2f}"
+    if s.unit == "C$":
+        return f"C${v:,.4f}"
     if s.unit == "count":
         return f"{v:,.0f}"
     return f"{v:,.1f}"
@@ -215,7 +275,10 @@ def fmt_value(s: Series, v: float | None) -> str:
 def fmt_change(s: Series, ch: float | None) -> str:
     if ch is None:
         return "—"
-    if s.unit == "%":
+    if s.unit == "%" and s.decimals == 1:           # unemployment, inflation: percentage points
+        pts = round(ch, 1)
+        return "no change" if not pts else f"{'+' if pts > 0 else '−'}{abs(pts):.1f} pts"
+    if s.unit == "%":                               # rates and yields: basis points
         bp = round(ch * 100)
         return "no change" if not bp else f"{'+' if bp > 0 else '−'}{abs(bp)} bps"
     return "no change" if abs(ch) < 0.05 else f"{'+' if ch > 0 else '−'}{abs(ch):.1f}%"
@@ -224,11 +287,30 @@ def fmt_change(s: Series, ch: float | None) -> str:
 # ---- fetching (network: no database here, so it can run off the main thread) ----
 
 def _get(url: str, body: bytes | None = None) -> object:
-    req = urllib.request.Request(url, data=body, headers={"User-Agent": "Aedalus-Nexus market data",
-                                                          "Content-Type": "application/json",
-                                                          "Accept": "application/json"})
+    """JSON from the Bank of Canada and Statistics Canada; the CSV text from FRED."""
+    fred = "fredgraph.csv" in url
+    # FRED stalls on a custom User-Agent; it answers Python's own at once
+    headers = {} if fred else {"User-Agent": "Aedalus-Nexus market data", "Content-Type": "application/json",
+                               "Accept": "application/json"}
+    req = urllib.request.Request(url, data=body, headers=headers)
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:     # noqa: S310 (fixed https addresses)
-        return json.loads(r.read().decode("utf-8"))
+        text = r.read().decode("utf-8")
+    return text if fred else json.loads(text)
+
+
+def parse_fred(text: str, sid: str) -> list[Point]:
+    """FRED's CSV (date, value; blank or "." on holidays) as the latest value in each month."""
+    lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+    if not lines or "," not in lines[0] or sid not in lines[0]:
+        raise ValueError("unexpected reply")
+    months: dict[str, Point] = {}
+    for ln in lines[1:]:
+        d, _, v = ln.partition(",")
+        try:
+            months[d[:7]] = Point(d[:7], float(v), d)
+        except ValueError:
+            continue
+    return sorted(months.values(), key=lambda p: p.period)
 
 
 def parse_boc(data: dict, ids: list[str]) -> dict[str, list[Point]]:
@@ -278,8 +360,15 @@ def parse_statcan(data: list, wanted: list[Series]) -> dict[str, list[Point]]:
             if p.get("value") is None:
                 continue
             ref = p.get("refPer", "")
-            pts.append(Point(_statcan_period(ref, s.freq), float(p["value"]), ref))
-        out[s.key] = sorted(pts, key=lambda p: p.period)
+            unit = 10 ** int(p.get("scalarFactorCode") or 0)      # 3 = thousands, 6 = millions …
+            pts.append(Point(_statcan_period(ref, s.freq), float(p["value"]) * unit * s.scale, ref))
+        pts.sort(key=lambda p: p.period)
+        if s.yoy:                                   # an index → its change on the same period a year before
+            index = {p.period: p.value for p in pts}
+            per_year = {"M": 12, "Q": 4, "Y": 1}[s.freq]
+            pts = [Point(p.period, round((p.value / index[b] - 1) * 100, 2), p.as_of) for p in pts
+                   if index.get(b := _back(p.period, s.freq, per_year))]
+        out[s.key] = pts
     return out
 
 
@@ -301,13 +390,34 @@ def fetch_all(today: date | None = None, get=_get) -> tuple[dict[str, list[Point
             problems.append(f"Bank of Canada: {e}")
     sc = [s for s in SERIES if s.fetch and s.fetch[0] == "statcan"]
     if sc:
+        per_year = {"M": 12, "Q": 4, "Y": 1}
         body = json.dumps([{"productId": s.fetch[1], "coordinate": s.fetch[2],
-                            "latestN": {"M": 12, "Q": 4, "Y": 1}[s.freq] * YEARS_BACK} for s in sc]).encode()
+                            "latestN": per_year[s.freq] * (YEARS_BACK + (1 if s.yoy else 0))} for s in sc]).encode()
         try:
             got.update(parse_statcan(get(STATCAN_URL, body), sc))
         except Exception as e:  # noqa: BLE001
             problems.append(f"Statistics Canada: {e}")
-    missing = [s.label for s in boc + sc if s.key not in got]
+    fred = [s for s in SERIES if s.fetch and s.fetch[0] == "fred"]
+    start = date(today.year - YEARS_BACK, 1, 1).isoformat()
+    down = []
+    for s in fred:
+        for attempt in range(2):                    # FRED now and then answers with a busy page: once more
+            try:
+                pts = parse_fred(get(FRED_URL.format(id=s.fetch[1], start=start)), s.fetch[1])
+                if pts:
+                    got[s.key] = pts
+                break
+            except OSError as e:                    # can't reach it: don't wait on every series in turn
+                if attempt:
+                    down.append(f"couldn't reach it ({e})")
+            except Exception as e:  # noqa: BLE001
+                if attempt:
+                    down.append(f"{s.label} ({e})")
+        if down and down[-1].startswith("couldn't reach"):
+            break
+    if down:
+        problems.append("FRED: " + "; ".join(down))
+    missing = [s.label for s in boc + sc + fred if s.key not in got]
     if missing and not problems:
         problems.append("No figures came back for: " + ", ".join(missing))
     return got, problems
