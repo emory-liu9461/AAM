@@ -2880,7 +2880,8 @@ class AssetManagementView(QWidget):
         if getattr(self, "market_page", None) is None:
             from .market_data_page import MarketDataPage
 
-            self.market_page = MarketDataPage(self.pf)
+            self.market_page = MarketDataPage(
+                self.pf, performances=lambda: self.summary.performances if self.summary else [])
             i = self.tabs.addTab(self.market_page, "Market Data")
             self.tabs.setTabVisible(i, False)          # opened with its button at the top
         return self.market_page

@@ -15,6 +15,8 @@ series):
   Treasury yield and the OECD index of Canadian share prices (Statistics Canada stopped publishing its TSX table).
 * **TRREB** — the GTA resale average and benchmark price, sales and new listings. TRREB doesn't offer them as a data
   feed, so they're entered each month from its Market Watch (or imported from a CSV).
+* **Cap rates** — GTA cap rates by property type (multi-residential, industrial, office, retail). They're published
+  quarterly in reports (CBRE, Altus, a broker), not as a data feed, so they're entered each quarter (or imported).
 
 Each series is kept as one value per period ("2026-10" for a month, "2026-Q2" for a quarter, "2025" for a year).
 The interest rates are daily or weekly; each month keeps its latest value.
@@ -36,8 +38,8 @@ TRREB_URL = "https://trreb.ca/market-data/market-watch/"
 TIMEOUT = 25
 
 HOUSING, RENTS, RATES = "GTA housing prices", "GTA rents", "Interest rates & bond yields"
-ECONOMY, MARKETS = "Economy", "Markets & commodities"
-GROUPS = [HOUSING, RENTS, RATES, ECONOMY, MARKETS]
+CAPS, ECONOMY, MARKETS = "Cap rates", "Economy", "Markets & commodities"
+GROUPS = [HOUSING, RENTS, CAPS, RATES, ECONOMY, MARKETS]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS market_points (
@@ -93,8 +95,19 @@ SERIES: list[Series] = [
            ("statcan", 46100092, "27.3.1.0.0.0.0.0.0.0"), "Average asking rent, apartments, Toronto CMA"),
     Series("cmhc_1br", "Toronto average rent — 1 bedroom (CMHC)", RENTS, "$", "Y", "CMHC via Statistics Canada",
            ("statcan", 34100133, "125.4.2.0.0.0.0.0.0.0"), "Purpose-built apartments, October survey (all tenants)"),
+    Series("vacancy_toronto", "Toronto rental vacancy rate", RENTS, "%", "Y", "CMHC via Statistics Canada",
+           ("statcan", 34100127, "23.0.0.0.0.0.0.0.0.0"), "Purpose-built apartments (6+ units), October survey",
+           good="down", decimals=1),
     Series("cmhc_2br", "Toronto average rent — 2 bedrooms (CMHC)", RENTS, "$", "Y", "CMHC via Statistics Canada",
            ("statcan", 34100133, "125.4.3.0.0.0.0.0.0.0"), "Purpose-built apartments, October survey (all tenants)"),
+    Series("cap_multires", "GTA multi-residential cap rate", CAPS, "%", "Q", "Entered",
+           note="Apartment buildings — from a quarterly cap rate report (CBRE, Altus) or your broker", good=""),
+    Series("cap_industrial", "GTA industrial cap rate", CAPS, "%", "Q", "Entered",
+           note="From a quarterly cap rate report (CBRE, Altus) or your broker", good=""),
+    Series("cap_office", "GTA office cap rate", CAPS, "%", "Q", "Entered",
+           note="From a quarterly cap rate report (CBRE, Altus) or your broker", good=""),
+    Series("cap_retail", "GTA retail cap rate", CAPS, "%", "Q", "Entered",
+           note="From a quarterly cap rate report (CBRE, Altus) or your broker", good=""),
     Series("boc_policy", "Bank of Canada policy rate", RATES, "%", "M", "Bank of Canada", ("boc", "V39079"),
            "Target for the overnight rate", good="down"),
     Series("prime", "Prime rate", RATES, "%", "M", "Bank of Canada", ("boc", "V80691311"), good="down"),
@@ -230,8 +243,12 @@ def _back(period: str, freq: str, n: int) -> str:
 
 
 def latest(pf, key: str) -> Latest:
+    return latest_of(key, points(pf, key))
+
+
+def latest_of(key: str, pts: list[Point]) -> Latest:
+    """The latest value of these points (already in order), with the period before and a year before."""
     s = BY_KEY[key]
-    pts = points(pf, key)
     if not pts:
         return Latest(s)
     last = pts[-1]
@@ -470,19 +487,49 @@ def due(pf, now: datetime | None = None) -> bool:
 
 # ---- TRREB figures, entered by hand or from a CSV ----
 
+TRREB_KEYS = ["trreb_avg", "trreb_benchmark", "trreb_sales", "trreb_listings"]
+CAP_KEYS = ["cap_multires", "cap_industrial", "cap_office", "cap_retail"]
+
+
 def enter_month(pf, month: str, values: dict[str, float | None]) -> None:
     """``month`` as YYYY-MM; ``values`` keyed by series (TRREB ones); None or 0 leaves a figure out."""
     datetime.strptime(month, "%Y-%m")
     for k, v in values.items():
         s = BY_KEY[k]
-        if not s.manual:
-            raise ValueError(f"{s.label} is pulled in automatically")
+        if not s.manual or s.freq != "M":
+            raise ValueError(f"{s.label} isn't entered by the month")
         if v:
             save_points(pf, k, [Point(month, float(v), month + "-01")], "TRREB (entered)")
 
 
+def enter_quarter(pf, quarter: str, values: dict[str, float | None]) -> None:
+    """``quarter`` as YYYY-Qn; ``values`` (cap rates, in %) keyed by series; None or 0 leaves a figure out."""
+    if len(quarter) != 7 or quarter[4:6] != "-Q" or quarter[6] not in "1234" or not quarter[:4].isdigit():
+        raise ValueError(f"Not a quarter: {quarter!r}")
+    for k, v in values.items():
+        s = BY_KEY[k]
+        if not s.manual or s.freq != "Q":
+            raise ValueError(f"{s.label} isn't entered by the quarter")
+        if v:
+            if not 0 < float(v) < 30:
+                raise ValueError(f"{s.label}: {v} doesn't look like a cap rate (enter it as a %, e.g. 4.25)")
+            m = (int(quarter[-1]) - 1) * 3 + 1
+            save_points(pf, k, [Point(quarter, float(v), f"{quarter[:4]}-{m:02d}-01")], "Entered")
+
+
 CSV_COLUMNS = {"average": "trreb_avg", "avg": "trreb_avg", "benchmark": "trreb_benchmark", "hpi": "trreb_benchmark",
-               "sales": "trreb_sales", "listings": "trreb_listings", "new listings": "trreb_listings"}
+               "sales": "trreb_sales", "listings": "trreb_listings", "new listings": "trreb_listings",
+               "multi": "cap_multires", "apartment": "cap_multires", "industrial": "cap_industrial",
+               "office": "cap_office", "retail": "cap_retail"}
+
+
+def _quarter(text: str) -> str:
+    t = text.strip().upper().replace(" ", "").replace("-", "")
+    for a, b in ((t[:4], t[4:]), (t[2:], t[:2])):          # 2026Q3 / Q32026
+        if a.isdigit() and len(a) == 4 and len(b) == 2 and b[0] == "Q" and b[1] in "1234":
+            return f"{a}-{b}"
+    m = _month(text)
+    return f"{m[:4]}-Q{(int(m[5:]) - 1) // 3 + 1}"
 
 
 def _month(text: str) -> str:
@@ -501,15 +548,18 @@ def _number(text: str) -> float | None:
 
 
 def import_csv(pf, path: str | Path) -> int:
-    """A CSV with a Month column and any of: Average, Benchmark, Sales, New listings. Returns the months read."""
+    """A CSV with a Month (or Quarter) column and any of: Average, Benchmark, Sales, New listings (TRREB, by the
+    month) or Multi-residential, Industrial, Office, Retail (cap rates in %, by the quarter). Returns the rows
+    read."""
     with open(path, newline="", encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
     if not rows:
         return 0
     cols = {c: next((k for name, k in CSV_COLUMNS.items() if name in c.lower()), None) for c in rows[0]}
-    month_col = next((c for c in rows[0] if c.lower().strip() in ("month", "date", "period")), None)
+    month_col = next((c for c in rows[0] if c.lower().strip() in ("month", "date", "period", "quarter")), None)
     if month_col is None or not any(cols.values()):
-        raise ValueError("The CSV needs a Month column and at least one of: Average, Benchmark, Sales, New listings")
+        raise ValueError("The CSV needs a Month (or Quarter) column and at least one of: Average, Benchmark, Sales, "
+                         "New listings, or the cap rates Multi-residential, Industrial, Office, Retail")
     n = 0
     for r in rows:
         if not (r.get(month_col) or "").strip():
@@ -517,10 +567,30 @@ def import_csv(pf, path: str | Path) -> int:
         vals = {}
         for c, k in cols.items():
             if k and c != month_col:
-                v = _number(r.get(c) or "")
+                v = _number((r.get(c) or "").replace("%", ""))
                 if v:
                     vals[k] = v
+        monthly = {k: v for k, v in vals.items() if BY_KEY[k].freq == "M"}
+        quarterly = {k: v for k, v in vals.items() if BY_KEY[k].freq == "Q"}
+        if monthly:
+            enter_month(pf, _month(r[month_col]), monthly)
+        if quarterly:
+            enter_quarter(pf, _quarter(r[month_col]), quarterly)
         if vals:
-            enter_month(pf, _month(r[month_col]), vals)
             n += 1
     return n
+
+
+def available(s: Series, period: str) -> int:
+    """The month (year × 12 + month − 1) a figure for ``period`` is out — roughly, after its usual publication lag —
+    so the track record only uses what was known at the time."""
+    y = int(period[:4])
+    if s.freq == "Y":                                    # CMHC's October survey: out in January
+        return (y + 1) * 12
+    if s.freq == "Q":
+        end = y * 12 + int(period[-1]) * 3 - 1
+        return end + (1 if s.manual else 2)
+    m = y * 12 + int(period[5:7]) - 1
+    if s.daily:
+        return m
+    return m + (2 if s.key == "gdp_canada" else 1)

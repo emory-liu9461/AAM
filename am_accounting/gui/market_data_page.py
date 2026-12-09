@@ -20,9 +20,9 @@ AUTO = True            # check for new figures by itself (turned off in the test
 CHECK_EVERY_MS = 60 * 60 * 1000
 PER_ROW = 4
 HEADLINE = [("trreb_avg", "GTA average price"), ("rent_1br", "Toronto 1-bed asking rent"),
-            ("boc_policy", "BoC policy rate"), ("goc_5y", "5-year bond yield"),
-            ("unemp_toronto", "Toronto unemployment"), ("cpi_canada", "Inflation (Canada)"),
-            ("wti", "Oil (WTI)"), ("sp500", "S&P 500")]
+            ("cap_multires", "Multi-res cap rate"), ("boc_policy", "BoC policy rate"),
+            ("goc_5y", "5-year bond yield"), ("unemp_toronto", "Toronto unemployment"),
+            ("cpi_canada", "Inflation (Canada)"), ("wti", "Oil (WTI)"), ("sp500", "S&P 500")]
 
 
 # ---- updating in the background ----
@@ -161,90 +161,267 @@ class ScoreBar(QWidget):
             p.drawLine(QPointF(cx, top - 4), QPointF(cx, top + h + 4))
 
 
-class SignalsView(QWidget):
-    """Market Data → Signals: the overall call, each area's, and every signal with its reading and its rule."""
-
-    COLS = ["Signal", "Indicator", "Area", "Reading", "As of", "The rule"]
+class TrackChart(QWidget):
+    """The track record: bars for what the price benchmark did over the next 12 months (from each month), and the
+    signals' score that month as a line (scaled to the bars)."""
 
     def __init__(self):
         super().__init__()
-        lay = QVBoxLayout(self)
+        self.records: list[ms.Record] = []
+        self.setMinimumHeight(170)
+
+    def set_records(self, records) -> None:
+        self.records = records
+        self.update()
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        text, mid = self.palette().text().color(), self.palette().mid().color()
+        if not self.records:
+            p.setPen(self.palette().placeholderText().color())
+            p.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), "Not enough history yet")
+            return
+        f = p.font()
+        f.setPointSizeF(f.pointSizeF() * 0.85)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        top, bottom, left, right = 22, self.height() - fm.height() - 6, 46, self.width() - 40
+        span = max(max(abs(r.future) for r in self.records), 1.0) * 1.1
+
+        def y(v):                                      # % change: −span … +span
+            return top + (bottom - top) * (span - v) / (2 * span)
+
+        n = len(self.records)
+        bw = (right - left) / n
+        p.setPen(QPen(mid, 1, Qt.PenStyle.DotLine))
+        p.drawLine(QPointF(left, y(0)), QPointF(right, y(0)))
+        p.setPen(text)
+        for v in (span / 1.1, -span / 1.1):
+            p.drawText(QRectF(0, y(v) - 8, left - 4, 16), int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                       f"{v:+.0f}%")
+        for v, lab in ((1, "+1"), (-1, "−1")):
+            p.drawText(QRectF(right + 4, y(v * span / 1.1) - 8, 36, 16), int(Qt.AlignmentFlag.AlignLeft |
+                       Qt.AlignmentFlag.AlignVCenter), lab)
+        for k, r in enumerate(self.records):
+            c = QColor(POSITIVE if r.future >= 0 else NEGATIVE)
+            c.setAlpha(110)
+            y0, y1 = y(0), y(r.future)
+            p.fillRect(QRectF(left + k * bw + 1, min(y0, y1), max(bw - 2, 1), abs(y1 - y0)), c)
+        p.setPen(QPen(QColor("#2a6fdb"), 2))
+        for k in range(1, n):
+            a, b = self.records[k - 1], self.records[k]
+            p.drawLine(QPointF(left + (k - 0.5) * bw, y(a.score * span / 1.1)),
+                       QPointF(left + (k + 0.5) * bw, y(b.score * span / 1.1)))
+        p.setPen(text)
+        p.drawText(QRectF(left, bottom + 3, 120, fm.height()), int(Qt.AlignmentFlag.AlignLeft),
+                   md.period_label(self.records[0].month))
+        p.drawText(QRectF(right - 120, bottom + 3, 120, fm.height()), int(Qt.AlignmentFlag.AlignRight),
+                   md.period_label(self.records[-1].month))
+        p.drawText(QRectF(left, 2, right - left, 16), int(Qt.AlignmentFlag.AlignLeft),
+                   "Bars: price change over the next 12 months   ·   Line: the signals' score that month (−1 … +1)")
+
+
+class SignalsView(QWidget):
+    """Market Data → Signals: the price outlook from the leading signals, the price benchmark beside it, every signal
+    with its rule, and how well the signals have called prices before."""
+
+    COLS = ["Signal", "Indicator", "Area", "Weight", "Reading", "As of", "The rule"]
+
+    def __init__(self):
+        super().__init__()
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
         card = QFrame()
         card.setFrameShape(QFrame.Shape.StyledPanel)
         cl = QHBoxLayout(card)
         left = QVBoxLayout()
-        cap = QLabel("Overall, the signals point to")
+        cap = QLabel("Price outlook — the next 12 months")
         cap.setStyleSheet(f"color: {MUTED.name()}")
         left.addWidget(cap)
         self.verdict = QLabel("—")
         vf = QFont(self.verdict.font())
-        vf.setPointSizeF(vf.pointSizeF() * 2.2)
+        vf.setPointSizeF(vf.pointSizeF() * 2.0)
         vf.setBold(True)
         self.verdict.setFont(vf)
         left.addWidget(self.verdict)
         self.counts = QLabel()
         self.counts.setTextFormat(Qt.TextFormat.RichText)
         left.addWidget(self.counts)
-        cl.addLayout(left, 1)
-        right = QVBoxLayout()
         self.bar = ScoreBar()
-        right.addWidget(self.bar)
+        left.addWidget(self.bar)
+        cl.addLayout(left, 3)
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.VLine)
+        cl.addWidget(sep)
+        right = QVBoxLayout()
+        cap2 = QLabel("Prices now — the benchmark")
+        cap2.setStyleSheet(f"color: {MUTED.name()}")
+        right.addWidget(cap2)
+        self.now = QLabel("—")
+        nf = QFont(self.now.font())
+        nf.setPointSizeF(nf.pointSizeF() * 1.5)
+        nf.setBold(True)
+        self.now.setFont(nf)
+        right.addWidget(self.now)
+        self.now_detail = QLabel()
+        self.now_detail.setTextFormat(Qt.TextFormat.RichText)
+        self.now_detail.setWordWrap(True)
+        right.addWidget(self.now_detail)
+        self.reading = QLabel()                         # what the outlook against prices now means
+        self.reading.setTextFormat(Qt.TextFormat.RichText)
+        self.reading.setWordWrap(True)
+        right.addWidget(self.reading)
+        right.addStretch(1)
+        cl.addLayout(right, 2)
+        lay.addWidget(card)
         self.areas = QLabel()
         self.areas.setTextFormat(Qt.TextFormat.RichText)
         self.areas.setWordWrap(True)
-        right.addWidget(self.areas)
-        cl.addLayout(right, 2)
-        lay.addWidget(card)
+        lay.addWidget(self.areas)
         self.table = QTableWidget(0, len(self.COLS))
         self.table.setHorizontalHeaderLabels(self.COLS)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setWordWrap(True)
+        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         head = self.table.horizontalHeader()
         head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        head.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        lay.addWidget(self.table, 1)
-        note = QLabel("Each signal is a rule of thumb, worked out here from the figures on the dashboard — nothing "
-                      "is sent anywhere. Housing, rents and interest rates count double, the economy one and a half, "
-                      "markets once; a signal without enough data isn't counted. A guide to reading the market, not "
-                      "advice.")
+        head.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(self.table)
+        # the track record
+        tr = QFrame()
+        tr.setFrameShape(QFrame.Shape.StyledPanel)
+        tl = QVBoxLayout(tr)
+        tt = QLabel("Track record — how the signals have called prices before")
+        tf = tt.font()
+        tf.setBold(True)
+        tt.setFont(tf)
+        tl.addWidget(tt)
+        self.track_text = QLabel()
+        self.track_text.setTextFormat(Qt.TextFormat.RichText)
+        self.track_text.setWordWrap(True)
+        tl.addWidget(self.track_text)
+        self.track_chart = TrackChart()
+        tl.addWidget(self.track_chart)
+        lay.addWidget(tr)
+        note = QLabel("Prices are the benchmark — what the signals try to call — so they aren't counted. The signals "
+                      "are the figures that move ahead of prices: bond yields and rates, rental vacancy and "
+                      "unemployment count most (the Weight column), the rest support them. Each is a rule of thumb "
+                      "worked out here from the dashboard's figures — nothing is sent anywhere. A guide to reading "
+                      "the market, not advice.")
         note.setObjectName("hint")
         note.setWordWrap(True)
         lay.addWidget(note)
+        lay.addStretch(1)
 
-    def fill(self, c: ms.Call) -> None:
-        self.verdict.setText(signal_text(c.direction, c.word))
+    def fill(self, c: ms.Call, track: ms.TrackRecord | None = None) -> None:
+        self.verdict.setText(signal_text(c.direction, c.outlook))
         self.verdict.setStyleSheet(f"color: {signal_colour(c.direction).name()}")
         g, n, sl = c.counts()
-        none = sum(1 for x in c.signals if x.signal is None)
-        self.counts.setText(f"<b style='color:{POSITIVE.name()}'>{g} growth</b> · {n} neutral · "
-                            f"<b style='color:{NEGATIVE.name()}'>{sl} slowing</b>"
+        none = sum(1 for x in c.leading if x.signal is None)
+        self.counts.setText(f"<b style='color:{POSITIVE.name()}'>{g} pointing up</b> · {n} neutral · "
+                            f"<b style='color:{NEGATIVE.name()}'>{sl} pointing down</b>"
                             + (f" <span style='color:{MUTED.name()}'>· {none} without enough data</span>" if none
-                               else ""))
+                               else "")
+                            + ("" if c.score is None else f" <span style='color:{MUTED.name()}'>· score "
+                               f"{c.score:+.2f}</span>".replace("+-", "−").replace(" -", " −")))
         self.bar.set_score(c.score)
+        bench = ms.prices_now(c)
+        if bench is None:
+            self.now.setText("—")
+            self.now.setStyleSheet("")
+            self.now_detail.setText(f"<span style='color:{MUTED.name()}'>No price figures yet</span>")
+            self.reading.setText("")
+        else:
+            self.now.setText(signal_text(bench.signal, bench.word))
+            self.now.setStyleSheet(f"color: {signal_colour(bench.signal).name()}")
+            self.now_detail.setText(f"{bench.name}: {bench.reading} <span style='color:{MUTED.name()}'>"
+                                    f"({bench.period})</span>")
+            if c.direction is None:
+                txt = ""
+            elif c.direction == bench.signal:
+                txt = "The signals agree with where prices are heading now: more of the same likely."
+            elif bench.signal == ms.SLOW and c.direction != ms.SLOW:
+                txt = ("Prices are falling now, but the signals point to " + ("a recovery" if c.direction ==
+                       ms.GROWTH else "them levelling off") + " — a possible turn.")
+            elif bench.signal == ms.GROWTH and c.direction != ms.GROWTH:
+                txt = ("Prices are rising now, but the signals point to " + ("a decline" if c.direction ==
+                       ms.SLOW else "them levelling off") + " — momentum may fade.")
+            else:
+                txt = ("Prices are flat now; the signals point to them " + ("rising" if c.direction == ms.GROWTH
+                       else "softening") + ".")
+            self.reading.setText(f"<span style='color:{MUTED.name()}'>{txt}</span>")
         parts = []
-        for area, gc in ms.by_group(c.signals).items():
-            if gc.score is None:
-                continue
-            parts.append(f"{area}: <b style='color:{signal_colour(gc.direction).name()}'>"
-                         f"{ARROW[gc.direction]} {gc.word.replace(' market', '')}</b>")
-        self.areas.setText(" &nbsp;·&nbsp; ".join(parts))
+        for area, gc in ms.by_area(c.signals).items():
+            if gc.score is not None:
+                parts.append(f"{area}: <b style='color:{signal_colour(gc.direction).name()}'>"
+                             f"{ARROW[gc.direction]} {WORDS_SHORT[gc.direction]}</b>")
+        self.areas.setText("<b>By area</b> &nbsp; " + " &nbsp;·&nbsp; ".join(parts) if parts else "")
         t = self.table
-        t.setRowCount(len(c.signals))
-        for r, x in enumerate(c.signals):
+        rows = c.leading + [None] + c.benchmark
+        t.clearSpans()
+        t.setRowCount(len(rows))
+        for r, x in enumerate(rows):
+            if x is None:                                # the benchmark below
+                head = QTableWidgetItem("PRICE BENCHMARK — what prices did (not counted)")
+                hf = head.font()
+                hf.setBold(True)
+                head.setFont(hf)
+                head.setForeground(MUTED)
+                t.setItem(r, 0, head)
+                for col in range(1, len(self.COLS)):
+                    t.setItem(r, col, QTableWidgetItem(""))
+                t.setSpan(r, 0, 1, len(self.COLS))
+                continue
             sig = QTableWidgetItem(signal_text(x.signal, x.word))
-            sig.setForeground(signal_colour(x.signal))
+            sig.setForeground(signal_colour(x.signal) if x.group != ms.BENCHMARK or x.signal is None else
+                              signal_colour(x.signal))
             f = sig.font()
             f.setBold(x.signal is not None)
             sig.setFont(f)
             t.setItem(r, 0, sig)
-            for col, v in enumerate((x.name, x.group, x.reading, x.period, x.why), start=1):
+            for col, v in enumerate((x.name, x.group, "—" if x.group == ms.BENCHMARK else f"{x.weight:g}",
+                                     x.reading, x.period, x.why), start=1):
                 it = QTableWidgetItem(v)
-                if x.signal is None:
+                if x.signal is None or x.group == ms.BENCHMARK:
                     it.setForeground(MUTED)
                 t.setItem(r, col, it)
         t.resizeRowsToContents()
+        t.setFixedHeight(t.horizontalHeader().height() + sum(t.rowHeight(r) for r in range(t.rowCount()))
+                         + 2 * t.frameWidth() + 2)
+        self.fill_track(track)
+
+    def fill_track(self, track: ms.TrackRecord | None) -> None:
+        if track is None or not track.records:
+            self.track_text.setText(f"<span style='color:{MUTED.name()}'>Not enough history yet: it needs the "
+                                    "price benchmark and the signals over at least a year.</span>")
+            self.track_chart.set_records([])
+            return
+        name = md.BY_KEY[track.benchmark].label
+        hr, cor = track.hit_rate, track.correlation
+        rs = track.records
+        verdict = ("a useful guide" if (cor or 0) >= 0.4 and hr >= 0.5 else
+                   "a rough guide" if (cor or 0) >= 0.2 else "not a reliable guide on its own")
+        self.track_text.setText(
+            f"Replaying the same rules on what was known each month ({md.period_label(rs[0].month)} to "
+            f"{md.period_label(rs[-1].month)}, {len(rs)} months) against <b>{name}</b> 12 months later: the call "
+            f"(rising, flat within ±{ms.OUTCOME_LINE:g}%, or softening) was right <b>{hr:.0%}</b> of the time"
+            + ("" if cor is None else f", and the score's correlation with the price change was "
+               f"<b>{cor:+.2f}</b>".replace("+-", "−")) + f" — so far {verdict}. "
+            f"<span style='color:{MUTED.name()}'>Enter TRREB's benchmark or average price for three years or more "
+            "and the record uses it instead of the new housing price index.</span>")
+        self.track_chart.set_records(rs)
+
+
+WORDS_SHORT = {ms.GROWTH: "Up", ms.NEUTRAL: "Flat", ms.SLOW: "Down", None: "—"}
 
 
 # ---- one figure ----
@@ -289,7 +466,7 @@ class Tile(QFrame):
         lay.addWidget(foot)
         self.enter = None
         if series.manual and on_enter is not None:
-            self.enter = QPushButton("Enter a Month…")
+            self.enter = QPushButton("Enter a Quarter…" if series.freq == "Q" else "Enter a Month…")
             self.enter.clicked.connect(lambda *_: on_enter())
             lay.addWidget(self.enter, 0, Qt.AlignmentFlag.AlignLeft)
 
@@ -297,7 +474,8 @@ class Tile(QFrame):
         if sig is None or sig.signal is None:
             self.badge.hide()
             return
-        self.badge.setText(signal_text(sig.signal, sig.word))
+        bench = sig.group == ms.BENCHMARK
+        self.badge.setText(("Benchmark: " if bench else "") + signal_text(sig.signal, sig.word))
         self.badge.setStyleSheet(badge_style(sig.signal))
         self.badge.setToolTip(f"{sig.name}: {sig.reading}\n{sig.why}")
         self.badge.show()
@@ -315,7 +493,8 @@ class Tile(QFrame):
         lt = md.latest(pf, s.key)
         self.value.setText(md.fmt_value(s, lt.value))
         if lt.value is None:
-            self.when.setText("Not entered yet — from TRREB's Market Watch" if s.manual else "Not pulled in yet")
+            self.when.setText(("Not entered yet — from a cap rate report" if s.group == md.CAPS else
+                               "Not entered yet — from TRREB's Market Watch") if s.manual else "Not pulled in yet")
             self.changes.setText("")
         else:
             per = {"M": "month", "Q": "quarter", "Y": "year"}[s.freq]
@@ -380,14 +559,139 @@ class TrrebDialog(QDialog):
         self.accept()
 
 
+class CapRateDialog(QDialog):
+    """GTA cap rates for a quarter, by property type (in %)."""
+
+    def __init__(self, pf, parent=None):
+        super().__init__(parent)
+        self.pf = pf
+        self.setWindowTitle("Enter Cap Rates for a Quarter")
+        form = QFormLayout(self)
+        row = QHBoxLayout()
+        self.quarter = QComboBox()
+        for q in range(1, 5):
+            self.quarter.addItem(f"Q{q}", q)
+        today = QDate.currentDate()
+        last = (today.month() - 1) // 3                   # the quarter just finished
+        year = today.year() if last else today.year() - 1
+        self.quarter.setCurrentIndex((last or 4) - 1)
+        self.year = QDoubleSpinBox()
+        self.year.setDecimals(0)
+        self.year.setRange(1990, 2100)
+        self.year.setValue(year)
+        row.addWidget(self.quarter)
+        row.addWidget(self.year)
+        form.addRow("Quarter", row)
+        self.quarter.currentIndexChanged.connect(lambda *_: self._load())
+        self.year.valueChanged.connect(lambda *_: self._load())
+        self.boxes: dict[str, QDoubleSpinBox] = {}
+        for k in md.CAP_KEYS:
+            b = QDoubleSpinBox()
+            b.setRange(0, 29.99)
+            b.setDecimals(2)
+            b.setSingleStep(0.25)
+            b.setSuffix("%")
+            b.setSpecialValueText("—")
+            self.boxes[k] = b
+            form.addRow(md.BY_KEY[k].label.replace("GTA ", "").replace(" cap rate", "").capitalize(), b)
+        hint = QLabel("From a quarterly cap rate report (CBRE, Altus …) or your broker — use the same source each "
+                      "quarter so the trend is fair.")
+        hint.setWordWrap(True)
+        hint.setObjectName("hint")
+        form.addRow(hint)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.save)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+        self._load()
+
+    def quarter_key(self) -> str:
+        return f"{int(self.year.value())}-Q{self.quarter.currentData()}"
+
+    def _load(self) -> None:
+        q = self.quarter_key()
+        for k, b in self.boxes.items():
+            b.setValue(next((p.value for p in md.points(self.pf, k) if p.period == q), 0))
+
+    def save(self) -> None:
+        vals = {k: b.value() or None for k, b in self.boxes.items()}
+        if not any(vals.values()):
+            error(self, "Enter Cap Rates", "Enter at least one cap rate")
+            return
+        md.enter_quarter(self.pf, self.quarter_key(), vals)
+        self.accept()
+
+
+class PortfolioCapTile(QFrame):
+    """Your own properties' cap rate, beside the market's."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setObjectName("marketTile")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(4)
+        t = QLabel("Your portfolio's cap rate")
+        tf = t.font()
+        tf.setBold(True)
+        t.setFont(tf)
+        lay.addWidget(t)
+        self.value = QLabel("—")
+        vf = QFont(self.value.font())
+        vf.setPointSizeF(vf.pointSizeF() * 1.9)
+        vf.setBold(True)
+        self.value.setFont(vf)
+        lay.addWidget(self.value)
+        self.detail = QLabel()
+        self.detail.setTextFormat(Qt.TextFormat.RichText)
+        self.detail.setWordWrap(True)
+        lay.addWidget(self.detail)
+        lay.addStretch(1)
+        foot = QLabel("Your real-estate holdings: the last 12 months' NOI (revenue less operating costs, from the "
+                      "books) over their value (equity value plus debt), each at 100%.")
+        foot.setWordWrap(True)
+        foot.setStyleSheet(f"color: {MUTED.name()}; font-size: 8pt")
+        lay.addWidget(foot)
+
+    def fill(self, pf, performances) -> None:
+        from ..money import fmt_money
+
+        pc = ms.portfolio_cap(performances)
+        self.value.setText("—" if pc.rate is None else f"{pc.rate:.2f}%")
+        muted = MUTED.name()
+        if pc.rate is None:
+            self.detail.setText(f"<span style='color:{muted}'>No real-estate holding with NOI and a value yet"
+                                + (f" ({', '.join(pc.left_out)})" if pc.left_out else "") + "</span>")
+            return
+        lines = [f"<span style='color:{muted}'>{pc.count} propert{'y' if pc.count == 1 else 'ies'} · NOI "
+                 f"{fmt_money(pc.noi)} on {fmt_money(pc.value)}</span>"]
+        mkt, ten = md.latest(pf, "cap_multires"), md.latest(pf, "goc_10y")
+        if mkt.value is not None:
+            bp = round((pc.rate - mkt.value) * 100)
+            lines.append(f"<span style='color:{muted}'>vs GTA multi-res ({md.period_label(mkt.period)})</span> "
+                         f"<b>{'+' if bp > 0 else '−' if bp < 0 else ''}{abs(bp)} bps</b>"
+                         + (" — more income for the price" if bp > 0 else " — priced richer than the market"
+                            if bp < 0 else ""))
+        if ten.value is not None:
+            sp = pc.rate - ten.value
+            lines.append(f"<span style='color:{muted}'>over the 10-year bond yield</span> "
+                         f"<b style='color:{(POSITIVE if sp >= 2 else NEGATIVE if sp <= 1 else MUTED).name()}'>"
+                         f"{sp:+.2f} pts</b>".replace("+-", "−").replace(">-", ">−"))
+        if pc.left_out:
+            lines.append(f"<span style='color:{muted}'>Left out (no NOI or value): {', '.join(pc.left_out)}</span>")
+        self.detail.setText("<br>".join(lines))
+
+
 # ---- the page ----
 
 class MarketDataPage(QWidget):
     updated = Signal()
 
-    def __init__(self, pf):
+    def __init__(self, pf, performances=None):
         super().__init__()
         self.pf = pf
+        self.performances = performances or (lambda: [])     # () -> the portfolio's performances
         self._busy = False
         self._done = _Done()
         self._done.finished.connect(self._fetched)
@@ -407,7 +711,8 @@ class MarketDataPage(QWidget):
         self.verdict_btn = QPushButton()              # the overall call; opens the signals
         self.verdict_btn.setFlat(True)
         self.verdict_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.verdict_btn.setToolTip("What the signals point to — click for each signal and its rule")
+        self.verdict_btn.setToolTip("Where the leading signals say prices are headed over the next 12 months — "
+                                    "click for each signal, its rule and the track record")
         self.verdict_btn.clicked.connect(lambda *_: self.tabs.setCurrentWidget(self.signals_view))
         bar.addWidget(self.verdict_btn)
         bar.addStretch(1)
@@ -427,8 +732,13 @@ class MarketDataPage(QWidget):
         enter.setToolTip("TRREB's GTA resale figures aren't a data feed: enter them from its monthly Market Watch")
         enter.clicked.connect(lambda *_: self.enter_trreb())
         bar.addWidget(enter)
-        imp = QPushButton("Import TRREB CSV…")
-        imp.setToolTip("A CSV with a Month column and any of: Average, Benchmark, Sales, New listings")
+        caps = QPushButton("Enter Cap Rates…")
+        caps.setToolTip("GTA cap rates by property type, each quarter, from a cap rate report or your broker")
+        caps.clicked.connect(lambda *_: self.enter_caps())
+        bar.addWidget(caps)
+        imp = QPushButton("Import CSV…")
+        imp.setToolTip("TRREB figures (a Month column and any of: Average, Benchmark, Sales, New listings) or cap "
+                       "rates (a Quarter column and any of: Multi-residential, Industrial, Office, Retail)")
         imp.clicked.connect(lambda *_: self.import_trreb())
         bar.addWidget(imp)
         lay.addLayout(bar)
@@ -492,10 +802,14 @@ class MarketDataPage(QWidget):
             grid.setSpacing(10)
             members = [s for s in md.SERIES if s.group == group]
             for i, s in enumerate(members):
-                tile = Tile(s, on_enter=self.enter_trreb)
+                tile = Tile(s, on_enter=self.enter_caps if s.group == md.CAPS else self.enter_trreb)
                 tile.setMinimumHeight(250)
                 self.tiles[s.key] = tile
                 grid.addWidget(tile, i // PER_ROW, i % PER_ROW)
+            if group == md.CAPS:                       # your own properties beside the market
+                self.portfolio_cap = PortfolioCapTile()
+                k = len(members)
+                grid.addWidget(self.portfolio_cap, k // PER_ROW, k % PER_ROW)
             for c in range(PER_ROW):
                 grid.setColumnStretch(c, 1)
             il.addLayout(grid)
@@ -549,6 +863,11 @@ class MarketDataPage(QWidget):
     def refresh(self) -> None:
         for t in self.tiles.values():
             t.fill(self.pf)
+        try:
+            perfs = self.performances() or []
+        except Exception:  # noqa: BLE001
+            perfs = []
+        self.portfolio_cap.fill(self.pf, perfs)
         for key, (val, sub) in self.heads.items():
             tile = self.tiles[key]
             lt = md.latest(self.pf, key)
@@ -566,20 +885,27 @@ class MarketDataPage(QWidget):
         self.fill_data()
 
     def fill_signals(self) -> None:
-        c = self.call = ms.call(self.pf)
-        self.signals_view.fill(c)
+        data = ms.Data(self.pf)
+        c = self.call = ms.call(None, ms.signals_of(data))
+        self.track = ms.track_record(data=data)
+        self.signals_view.fill(c, self.track)
         g, n, sl = c.counts()
-        self.verdict_btn.setText(f"Signals: {signal_text(c.direction, c.word)}" + (
-            f"  ({g} growth · {n} neutral · {sl} slowing)" if c.score is not None else ""))
+        self.verdict_btn.setText(f"Outlook: {signal_text(c.direction, c.outlook)}" + (
+            f"  ({g} up · {n} neutral · {sl} down)" if c.score is not None else ""))
         self.verdict_btn.setStyleSheet(f"color: {signal_colour(c.direction).name()}; font-weight: bold")
-        by_key = {x.key: x for x in c.signals if x.key}
+        by_key = {}
+        for x in c.signals:
+            if x.key and x.key not in by_key:
+                by_key[x.key] = x
         for key, tile in self.tiles.items():
             tile.set_signal(by_key.get(key))
-        for area, gc in ms.by_group(c.signals).items():
-            h = self.group_heads[area]
-            h.setText(area + ("" if gc.score is None else
-                              f" &nbsp;<span style='color:{signal_colour(gc.direction).name()}; font-size:small'>"
-                              f"{ARROW[gc.direction]} {gc.word.replace(' market', '')}</span>"))
+        for group, h in self.group_heads.items():          # each section: its counted signals
+            mine = [x for x in c.leading if x.key and md.BY_KEY[x.key].group == group]
+            sc = ms.score_of(mine)
+            d = None if sc is None else ms.Call(sc, mine).direction
+            h.setText(group + ("" if sc is None else
+                               f" &nbsp;<span style='color:{signal_colour(d).name()}; font-size:small'>"
+                               f"{ARROW[d]} {WORDS_SHORT[d]}</span>"))
 
     def fill_data(self) -> None:
         key = self.pick.currentData()
@@ -648,16 +974,20 @@ class MarketDataPage(QWidget):
         if TrrebDialog(self.pf, self).exec():
             self.refresh()
 
+    def enter_caps(self) -> None:
+        if CapRateDialog(self.pf, self).exec():
+            self.refresh()
+
     def import_trreb(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Import TRREB Figures", "", "CSV files (*.csv)")
+        path, _ = QFileDialog.getOpenFileName(self, "Import Figures", "", "CSV files (*.csv)")
         if not path:
             return
         try:
             n = md.import_csv(self.pf, path)
         except Exception as e:  # noqa: BLE001
-            error(self, "Import TRREB Figures", str(e))
+            error(self, "Import Figures", str(e))
             return
-        info(self, "Import TRREB Figures", f"{n} month{'s' if n != 1 else ''} imported.")
+        info(self, "Import Figures", f"{n} row{'s' if n != 1 else ''} imported.")
         self.refresh()
 
     def delete_point(self) -> None:
