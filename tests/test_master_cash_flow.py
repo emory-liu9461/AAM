@@ -39,7 +39,7 @@ def test_next_twelve_months_everything_together(app, tmp_path):
 
     from am_accounting.gui.master_cash_flow_page import MasterCashFlowPage
 
-    page = MasterCashFlowPage(pf)
+    page = MasterCashFlowPage(pf, today=date(2026, 11, 15))
     page.past.setCurrentIndex(0)                                       # the coming months only
     t = page.table
     labels = [t.item(r, 0).text() for r in range(t.rowCount())]

@@ -65,3 +65,15 @@ def pytest_sessionfinish(session, exitstatus):
         w.close()
         w.deleteLater()
     app.processEvents()
+
+
+@pytest.fixture(autouse=True)
+def _no_market_data_fetching():
+    """The tests never reach the internet for market data (the page's own tests fake the fetch)."""
+    try:
+        from am_accounting.gui import market_data_page as mdp
+    except Exception:  # noqa: BLE001
+        yield
+        return
+    mdp.AUTO = False
+    yield

@@ -1,0 +1,487 @@
+"""Market Data (a section at the top, beside Portfolio Summary): a dashboard of GTA housing prices, GTA rents and
+Canadian interest rates — each with its latest figure, the change on the period before and on a year ago, and a
+chart — and the figures behind it (see market_data.py). It updates itself from the public sources daily or weekly,
+off the main thread, and works offline from what it pulled last."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QDate, QObject, QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QDoubleSpinBox,
+                               QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+                               QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
+                               QWidget)
+
+from .. import market_data as md
+from .common import MUTED, NEGATIVE, POSITIVE, confirm, error, info
+
+AUTO = True            # check for new figures by itself (turned off in the tests)
+CHECK_EVERY_MS = 60 * 60 * 1000
+PER_ROW = 4
+HEADLINE = [("trreb_avg", "GTA average price"), ("trreb_benchmark", "GTA benchmark price"),
+            ("rent_1br", "Toronto 1-bed asking rent"), ("boc_policy", "BoC policy rate"),
+            ("goc_5y", "5-year bond yield"), ("mortgage_5y", "5-year mortgage")]
+
+
+# ---- updating in the background ----
+
+class _Done(QObject):
+    finished = Signal(object)
+
+
+class _FetchJob(QRunnable):
+    def __init__(self, done: _Done):
+        super().__init__()
+        self.done = done
+
+    def run(self) -> None:
+        try:
+            result = md.fetch_all()
+        except Exception as e:  # noqa: BLE001
+            result = ({}, [str(e)])
+        self.done.finished.emit(result)
+
+
+# ---- a small line chart ----
+
+class MarketChart(QWidget):
+    def __init__(self, series: md.Series):
+        super().__init__()
+        self.series = series
+        self.pts: list[md.Point] = []
+        self.setMinimumHeight(120)
+
+    def set_points(self, pts: list[md.Point]) -> None:
+        self.pts = pts
+        self.update()
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        text, mid = self.palette().text().color(), self.palette().mid().color()
+        if len(self.pts) < 2:
+            p.setPen(self.palette().placeholderText().color())
+            p.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), "No history yet")
+            return
+        vals = [x.value for x in self.pts]
+        hi, lo = max(vals), min(vals)
+        pad = (hi - lo) * 0.1 or abs(hi) * 0.05 or 1
+        hi, lo = hi + pad, lo - pad
+        f = p.font()
+        f.setPointSizeF(f.pointSizeF() * 0.85)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        left = max(fm.horizontalAdvance(md.fmt_value(self.series, hi)),
+                   fm.horizontalAdvance(md.fmt_value(self.series, lo))) + 8
+        top, bottom, right = 6, self.height() - fm.height() - 6, self.width() - 6
+
+        def y(v):
+            return bottom - (bottom - top) * (v - lo) / (hi - lo)
+
+        n = len(vals)
+
+        def x(k):
+            return left + (right - left) * k / (n - 1)
+
+        for g in range(3):
+            v = lo + (hi - lo) * g / 2
+            p.setPen(QPen(mid, 1, Qt.PenStyle.DotLine))
+            p.drawLine(QPointF(left, y(v)), QPointF(right, y(v)))
+            p.setPen(text)
+            p.drawText(QRectF(0, y(v) - 8, left - 4, 16),
+                       int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), md.fmt_value(self.series, v))
+        p.setPen(text)
+        first, last = md.period_label(self.pts[0].period), md.period_label(self.pts[-1].period)
+        p.drawText(QRectF(left, bottom + 3, 120, fm.height()), int(Qt.AlignmentFlag.AlignLeft), first)
+        p.drawText(QRectF(right - 120, bottom + 3, 120, fm.height()), int(Qt.AlignmentFlag.AlignRight), last)
+        p.setPen(QPen(QColor("#2a6fdb"), 2))
+        for k in range(1, n):
+            p.drawLine(QPointF(x(k - 1), y(vals[k - 1])), QPointF(x(k), y(vals[k])))
+        p.setBrush(QColor("#2a6fdb"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(x(n - 1), y(vals[-1])), 3.5, 3.5)
+
+
+# ---- one figure ----
+
+class Tile(QFrame):
+    def __init__(self, series: md.Series, on_enter=None):
+        super().__init__()
+        self.series = series
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setObjectName("marketTile")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(3)
+        t = QLabel(series.label)
+        tf = t.font()
+        tf.setBold(True)
+        t.setFont(tf)
+        t.setWordWrap(True)
+        lay.addWidget(t)
+        self.value = QLabel("—")
+        vf = QFont(self.value.font())
+        vf.setPointSizeF(vf.pointSizeF() * 1.9)
+        vf.setBold(True)
+        self.value.setFont(vf)
+        lay.addWidget(self.value)
+        self.when = QLabel()
+        self.when.setStyleSheet(f"color: {MUTED.name()}")
+        lay.addWidget(self.when)
+        self.changes = QLabel()
+        self.changes.setTextFormat(Qt.TextFormat.RichText)
+        lay.addWidget(self.changes)
+        self.chart = MarketChart(series)
+        lay.addWidget(self.chart, 1)
+        foot = QLabel(series.source + (f" — {series.note}" if series.note else ""))
+        foot.setWordWrap(True)
+        foot.setStyleSheet(f"color: {MUTED.name()}; font-size: 8pt")
+        lay.addWidget(foot)
+        self.enter = None
+        if series.manual and on_enter is not None:
+            self.enter = QPushButton("Enter a Month…")
+            self.enter.clicked.connect(lambda *_: on_enter())
+            lay.addWidget(self.enter, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def _change_html(self, label: str, ch: float | None) -> str:
+        s = self.series
+        txt = md.fmt_change(s, ch)
+        colour = MUTED
+        if ch is not None and abs(ch) >= 0.005:
+            up_good = s.group != md.RATES            # higher rates cost the borrower
+            colour = POSITIVE if (ch > 0) == up_good else NEGATIVE
+        return f"<span style='color:{MUTED.name()}'>{label}</span> <b style='color:{colour.name()}'>{txt}</b>"
+
+    def fill(self, pf) -> None:
+        s = self.series
+        lt = md.latest(pf, s.key)
+        self.value.setText(md.fmt_value(s, lt.value))
+        if lt.value is None:
+            self.when.setText("Not entered yet — from TRREB's Market Watch" if s.manual else "Not pulled in yet")
+            self.changes.setText("")
+        else:
+            per = {"M": "month", "Q": "quarter", "Y": "year"}[s.freq]
+            self.when.setText(md.period_label(lt.period) + (f" (as of {lt.as_of})" if s.group == md.RATES and lt.as_of
+                                                           else ""))
+            parts = [self._change_html(f"vs last {per}", lt.change(lt.previous))]
+            if s.freq != "Y":
+                parts.append(self._change_html("vs a year ago", lt.change(lt.year_ago)))
+            self.changes.setText(" &nbsp;·&nbsp; ".join(parts))
+        self.chart.set_points(md.points(pf, s.key)[-{"M": 60, "Q": 20, "Y": 10}[s.freq]:])
+
+
+# ---- entering TRREB figures ----
+
+class TrrebDialog(QDialog):
+    KEYS = ["trreb_avg", "trreb_benchmark", "trreb_sales", "trreb_listings"]
+
+    def __init__(self, pf, parent=None):
+        super().__init__(parent)
+        self.pf = pf
+        self.setWindowTitle("Enter TRREB Figures for a Month")
+        form = QFormLayout(self)
+        self.month = QDateEdit(QDate.currentDate().addMonths(-1))
+        self.month.setDisplayFormat("MMMM yyyy")
+        self.month.dateChanged.connect(lambda *_: self._load())
+        form.addRow("Month", self.month)
+        self.boxes: dict[str, QDoubleSpinBox] = {}
+        for k in self.KEYS:
+            s = md.BY_KEY[k]
+            b = QDoubleSpinBox()
+            b.setRange(0, 100_000_000)
+            b.setDecimals(0)
+            b.setGroupSeparatorShown(True)
+            b.setSpecialValueText("—")
+            if s.unit == "$":
+                b.setPrefix("$")
+            self.boxes[k] = b
+            form.addRow(s.label.replace("GTA ", "").capitalize(), b)
+        link = QLabel(f"<a href='{md.TRREB_URL}'>Open TRREB Market Watch</a> (in your browser)")
+        link.setOpenExternalLinks(True)
+        form.addRow(link)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.save)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+        self._load()
+
+    def month_key(self) -> str:
+        d = self.month.date()
+        return f"{d.year():04d}-{d.month():02d}"
+
+    def _load(self) -> None:
+        m = self.month_key()
+        for k, b in self.boxes.items():
+            b.setValue(next((p.value for p in md.points(self.pf, k) if p.period == m), 0))
+
+    def save(self) -> None:
+        vals = {k: b.value() or None for k, b in self.boxes.items()}
+        if not any(vals.values()):
+            error(self, "Enter TRREB Figures", "Enter at least one figure")
+            return
+        md.enter_month(self.pf, self.month_key(), vals)
+        self.accept()
+
+
+# ---- the page ----
+
+class MarketDataPage(QWidget):
+    updated = Signal()
+
+    def __init__(self, pf):
+        super().__init__()
+        self.pf = pf
+        self._busy = False
+        self._done = _Done()
+        self._done.finished.connect(self._fetched)
+        lay = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        title = QLabel("Market Data")
+        f = title.font()
+        f.setPointSizeF(f.pointSizeF() * 1.4)
+        f.setBold(True)
+        title.setFont(f)
+        bar.addWidget(title)
+        bar.addSpacing(12)
+        self.last = QLabel()
+        self.last.setStyleSheet(f"color: {MUTED.name()}")
+        bar.addWidget(self.last)
+        bar.addStretch(1)
+        bar.addWidget(QLabel("Update automatically:"))
+        self.freq = QComboBox()
+        for text, key in (("Daily", "daily"), ("Weekly", "weekly"), ("Off", "off")):
+            self.freq.addItem(text, key)
+        self.freq.setCurrentIndex(max(self.freq.findData(md.frequency(pf)), 0))
+        self.freq.currentIndexChanged.connect(lambda *_: md.set_frequency(self.pf, self.freq.currentData()))
+        bar.addWidget(self.freq)
+        self.update_btn = QPushButton("Update Now")
+        self.update_btn.setObjectName("primary")
+        self.update_btn.setToolTip("Pull the latest figures from the Bank of Canada and Statistics Canada")
+        self.update_btn.clicked.connect(lambda *_: self.update_now())
+        bar.addWidget(self.update_btn)
+        enter = QPushButton("Enter TRREB Month…")
+        enter.setToolTip("TRREB's GTA resale figures aren't a data feed: enter them from its monthly Market Watch")
+        enter.clicked.connect(lambda *_: self.enter_trreb())
+        bar.addWidget(enter)
+        imp = QPushButton("Import TRREB CSV…")
+        imp.setToolTip("A CSV with a Month column and any of: Average, Benchmark, Sales, New listings")
+        imp.clicked.connect(lambda *_: self.import_trreb())
+        bar.addWidget(imp)
+        lay.addLayout(bar)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.hide()
+        lay.addWidget(self.status)
+
+        # the headline figures, big, in a bar across the top (like the Portfolio Summary)
+        self.headline = QFrame()
+        self.headline.setObjectName("marketHeadline")
+        self.headline.setFrameShape(QFrame.Shape.StyledPanel)
+        hl = QHBoxLayout(self.headline)
+        hl.setContentsMargins(14, 8, 14, 8)
+        self.heads: dict[str, tuple[QLabel, QLabel]] = {}
+        for i, (key, name) in enumerate(HEADLINE):
+            if i:
+                sep = QFrame()
+                sep.setFrameShape(QFrame.Shape.VLine)
+                sep.setStyleSheet(f"color: {MUTED.name()}")
+                hl.addWidget(sep)
+            cell = QVBoxLayout()
+            cell.setSpacing(0)
+            lab = QLabel(name)
+            lab.setStyleSheet(f"color: {MUTED.name()}")
+            val = QLabel("—")
+            vf = QFont(val.font())
+            vf.setPointSizeF(vf.pointSizeF() * 2.0)
+            vf.setBold(True)
+            val.setFont(vf)
+            sub = QLabel()
+            sub.setTextFormat(Qt.TextFormat.RichText)
+            cell.addWidget(lab)
+            cell.addWidget(val)
+            cell.addWidget(sub)
+            hl.addLayout(cell, 1)
+            self.heads[key] = (val, sub)
+        lay.addWidget(self.headline)
+
+        self.tabs = QTabWidget()
+        lay.addWidget(self.tabs, 1)
+        # dashboard
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        inner = QWidget()
+        il = QVBoxLayout(inner)
+        self.tiles: dict[str, Tile] = {}
+        for group in md.GROUPS:
+            h = QLabel(group)
+            hf = h.font()
+            hf.setPointSizeF(hf.pointSizeF() * 1.2)
+            hf.setBold(True)
+            h.setFont(hf)
+            il.addSpacing(6)
+            il.addWidget(h)
+            grid = QGridLayout()
+            grid.setSpacing(10)
+            members = [s for s in md.SERIES if s.group == group]
+            for i, s in enumerate(members):
+                tile = Tile(s, on_enter=self.enter_trreb)
+                tile.setMinimumHeight(250)
+                self.tiles[s.key] = tile
+                grid.addWidget(tile, i // PER_ROW, i % PER_ROW)
+            for c in range(PER_ROW):
+                grid.setColumnStretch(c, 1)
+            il.addLayout(grid)
+        il.addStretch(1)
+        scroll.setWidget(inner)
+        self.tabs.addTab(scroll, "Dashboard")
+        # the figures
+        data = QWidget()
+        dl = QVBoxLayout(data)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Series:"))
+        self.pick = QComboBox()
+        for s in md.SERIES:
+            self.pick.addItem(f"{s.label} ({s.source})", s.key)
+        self.pick.currentIndexChanged.connect(lambda *_: self.fill_data())
+        top.addWidget(self.pick, 1)
+        self.delete_btn = QPushButton("Delete Figure")
+        self.delete_btn.setToolTip("Take out a figure you entered")
+        self.delete_btn.clicked.connect(lambda *_: self.delete_point())
+        top.addWidget(self.delete_btn)
+        dl.addLayout(top)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Period", "Value", "As of", "Change"])
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        dl.addWidget(self.table, 1)
+        note = QLabel("Public data only: the Bank of Canada (interest rates) and Statistics Canada (the new housing "
+                      "price index, asking rents, and CMHC's rents). Nothing about you or your companies is sent. "
+                      "TRREB's GTA resale figures are entered by hand each month.")
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+        dl.addWidget(note)
+        self.tabs.addTab(data, "Figures")
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(CHECK_EVERY_MS)
+        self.timer.timeout.connect(self.check_due)
+        if AUTO:
+            self.timer.start()
+            QTimer.singleShot(1500, self.check_due)
+        self.refresh()
+
+    # -- filling --
+
+    def refresh(self) -> None:
+        for t in self.tiles.values():
+            t.fill(self.pf)
+        for key, (val, sub) in self.heads.items():
+            tile = self.tiles[key]
+            lt = md.latest(self.pf, key)
+            val.setText(md.fmt_value(tile.series, lt.value))
+            if lt.value is None:
+                sub.setText(f"<span style='color:{MUTED.name()}'>not entered yet</span>" if tile.series.manual
+                            else "")
+            else:
+                ago = lt.change(lt.year_ago)
+                sub.setText(f"<span style='color:{MUTED.name()}'>{md.period_label(lt.period)}</span>"
+                            + (" &nbsp;" + tile._change_html("vs 1 yr", ago) if ago is not None else ""))
+        last = md.last_update(self.pf)
+        self.last.setText(f"Updated {last:%b %d, %Y %H:%M}" if last else "Not updated yet")
+        self.fill_data()
+
+    def fill_data(self) -> None:
+        key = self.pick.currentData()
+        if not key:
+            return
+        s = md.BY_KEY[key]
+        pts = list(reversed(md.points(self.pf, key)))
+        t = self.table
+        t.setRowCount(len(pts))
+        for r, p in enumerate(pts):
+            prev = pts[r + 1].value if r + 1 < len(pts) else None
+            ch = None
+            if prev is not None:
+                ch = p.value - prev if s.unit == "%" else ((p.value - prev) / prev * 100 if prev else None)
+            for c, v in enumerate((md.period_label(p.period), md.fmt_value(s, p.value), p.as_of,
+                                   md.fmt_change(s, ch) if prev is not None else "")):
+                it = QTableWidgetItem(v)
+                it.setData(Qt.ItemDataRole.UserRole, p.period)
+                if c:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                t.setItem(r, c, it)
+        self.delete_btn.setEnabled(s.manual)
+
+    # -- updating --
+
+    def check_due(self) -> None:
+        if md.due(self.pf):
+            self.update_now(quiet=True)
+
+    def update_now(self, quiet: bool = False) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self._quiet = quiet
+        self.update_btn.setEnabled(False)
+        self.update_btn.setText("Updating…")
+        QThreadPool.globalInstance().start(_FetchJob(self._done))
+
+    def _fetched(self, result) -> None:
+        got, problems = result
+        self._busy = False
+        self.update_btn.setEnabled(True)
+        self.update_btn.setText("Update Now")
+        try:
+            n = md.store(self.pf, got)
+        except Exception as e:  # noqa: BLE001
+            n, problems = 0, problems + [str(e)]
+        self.show_status(n, problems)
+        self.refresh()
+        self.updated.emit()
+
+    def show_status(self, n: int, problems: list[str]) -> None:
+        if problems:
+            self.status.setText("<b style='color:%s'>Couldn't update everything</b> — showing the figures pulled "
+                                "last. %s" % (NEGATIVE.name(), "; ".join(problems)))
+            self.status.show()
+        elif not getattr(self, "_quiet", False):
+            self.status.setText(f"Up to date — {n} new or revised figure{'s' if n != 1 else ''}.")
+            self.status.show()
+        else:
+            self.status.hide()
+
+    # -- TRREB --
+
+    def enter_trreb(self) -> None:
+        if TrrebDialog(self.pf, self).exec():
+            self.refresh()
+
+    def import_trreb(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Import TRREB Figures", "", "CSV files (*.csv)")
+        if not path:
+            return
+        try:
+            n = md.import_csv(self.pf, path)
+        except Exception as e:  # noqa: BLE001
+            error(self, "Import TRREB Figures", str(e))
+            return
+        info(self, "Import TRREB Figures", f"{n} month{'s' if n != 1 else ''} imported.")
+        self.refresh()
+
+    def delete_point(self) -> None:
+        key = self.pick.currentData()
+        r = self.table.currentRow()
+        if not key or r < 0 or not md.BY_KEY[key].manual:
+            return
+        period = self.table.item(r, 0).data(Qt.ItemDataRole.UserRole)
+        if confirm(self, "Delete Figure", f"Delete {md.BY_KEY[key].label} for {md.period_label(period)}?"):
+            md.delete_point(self.pf, key, period)
+            self.refresh()
+
+    def open_trreb(self) -> None:
+        QDesktopServices.openUrl(QUrl(md.TRREB_URL))

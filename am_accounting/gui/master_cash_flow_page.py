@@ -13,9 +13,10 @@ from .common import ALIGN_RIGHT, MUTED, NEGATIVE, POSITIVE, confirm, error
 
 
 class MasterCashFlowPage(QWidget):
-    def __init__(self, pf, performances=None, parent=None):
+    def __init__(self, pf, performances=None, parent=None, today=None):
         super().__init__(parent)
         self.pf = pf
+        self.today = today                                     # None: the real today
         self.performances = performances or (lambda: None)     # () -> the portfolio's performances (or None)
         from PySide6.QtWidgets import QTabWidget
 
@@ -90,7 +91,7 @@ class MasterCashFlowPage(QWidget):
 
     def fill(self) -> None:
         d = self.data = mcf.build(self.pf, self.performances(), past=self.past.currentData() or 0,
-                                  with_potential=self.potential.isChecked())
+                                  with_potential=self.potential.isChecked(), today=self.today)
         k = d.n_actual
         heads = [lab + ("\n(to date)" if i == k - 1 else "\n(actual)" if i < k else "") for i, lab in enumerate(d.labels)]
         cols = ["", *heads] + (["Past (actual)"] if k else []) + ["Next 12 months"]

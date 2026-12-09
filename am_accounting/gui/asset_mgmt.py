@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QEvent, QObject, QRectF, Qt, Signal
+from PySide6.QtCore import QDate, QEvent, QObject, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
@@ -2341,6 +2341,13 @@ class AssetManagementView(QWidget):
         self.deals_btn.setToolTip("Deals being looked at: new deals, under due diligence, under contract")
         self.deals_btn.clicked.connect(self.show_deals)
         bar.addWidget(self.deals_btn)
+        self.market_btn = QPushButton("Market Data")
+        self.market_btn.setCheckable(True)
+        self.market_btn.setObjectName("primary")
+        self.market_btn.setToolTip("GTA housing prices, GTA rents and Canadian interest rates — pulled from public "
+                                   "sources daily or weekly")
+        self.market_btn.clicked.connect(lambda *_: self.show_market())
+        bar.addWidget(self.market_btn)
         self.company_btn = QPushButton("Company Pages")
         self.company_btn.setCheckable(True)
         self.company_btn.setObjectName("primary")
@@ -2818,6 +2825,10 @@ class AssetManagementView(QWidget):
         self.tabs.blockSignals(False)
         self.summary_btn.setChecked(True)
         self._top_buttons()
+        self._market_start = QTimer(self)                  # owned by the view: never fires after it's gone
+        self._market_start.setSingleShot(True)
+        self._market_start.timeout.connect(self._start_market_updates)
+        self._market_start.start(3000)
 
     def show_portfolio(self, page=None) -> None:
         """The portfolio area (Summary, Holdings, Consolidated Financials, Managed Companies)."""
@@ -2863,6 +2874,30 @@ class AssetManagementView(QWidget):
             pg = self.personal_page
             pg.tabs.setCurrentWidget({"net_worth": pg.net_worth, "budget": pg.budget, "income": pg.income}[tab])
         self.tabs.setCurrentWidget(self.personal_page)
+        self._top_buttons()
+
+    def _market_page(self):
+        if getattr(self, "market_page", None) is None:
+            from .market_data_page import MarketDataPage
+
+            self.market_page = MarketDataPage(self.pf)
+            i = self.tabs.addTab(self.market_page, "Market Data")
+            self.tabs.setTabVisible(i, False)          # opened with its button at the top
+        return self.market_page
+
+    def _start_market_updates(self) -> None:
+        """Market figures keep updating in the background (daily or weekly) whether or not the page is open."""
+        from . import market_data_page as mdp
+        from .. import market_data as md
+
+        if mdp.AUTO and md.frequency(self.pf) != "off":
+            self._market_page()
+
+    def show_market(self) -> None:
+        """Market Data (beside Deal Pipeline): GTA housing prices, rents and interest rates (see market_data.py)."""
+        page = self._market_page()
+        page.refresh()
+        self.tabs.setCurrentWidget(page)
         self._top_buttons()
 
     def show_contacts(self) -> None:
@@ -2957,7 +2992,10 @@ class AssetManagementView(QWidget):
         deals = page is getattr(self, "deals_page", None)
         worth = page is not None and page is getattr(self, "personal_page", None)
         people = page is not None and page is getattr(self, "contacts_page", None)
-        other = portfolio or deals or worth or people
+        market = page is not None and page is getattr(self, "market_page", None)
+        other = portfolio or deals or worth or people or market
+        if hasattr(self, "market_btn"):
+            self.market_btn.setChecked(market)
         if hasattr(self, "contacts_btn"):
             self.contacts_btn.setChecked(people)
         self.summary_btn.setChecked(portfolio)
