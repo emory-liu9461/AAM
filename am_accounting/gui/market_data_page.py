@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QDialog,
                                QWidget)
 
 from .. import market_data as md
+from .. import market_signals as ms
 from .common import MUTED, NEGATIVE, POSITIVE, confirm, error, info
 
 AUTO = True            # check for new figures by itself (turned off in the tests)
@@ -103,6 +104,149 @@ class MarketChart(QWidget):
         p.drawEllipse(QPointF(x(n - 1), y(vals[-1])), 3.5, 3.5)
 
 
+# ---- signals: growth / neutral / slowing ----
+
+ARROW = {ms.GROWTH: "▲", ms.NEUTRAL: "●", ms.SLOW: "▼", None: "○"}
+
+
+def signal_colour(sig: int | None) -> QColor:
+    return {ms.GROWTH: POSITIVE, ms.SLOW: NEGATIVE}.get(sig, MUTED)
+
+
+def signal_text(sig: int | None, word: str) -> str:
+    return f"{ARROW.get(sig, '○')} {word}"
+
+
+def badge_style(sig: int | None) -> str:
+    c = signal_colour(sig)
+    return (f"color: {c.name()}; border: 1px solid {c.name()}; border-radius: 9px; padding: 1px 8px; "
+            "font-weight: bold")
+
+
+class ScoreBar(QWidget):
+    """Where the overall score sits between slow (−1, left) and growth (+1, right), the balanced band shaded."""
+
+    def __init__(self):
+        super().__init__()
+        self.score: float | None = None
+        self.setMinimumHeight(34)
+
+    def set_score(self, score: float | None) -> None:
+        self.score = score
+        self.update()
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, top, h = self.width() - 2, 6, 12
+
+        def x(v):
+            return 1 + (v + 1) / 2 * w
+
+        for lo, hi, c in ((-1, -ms.CALL_LINE, NEGATIVE), (-ms.CALL_LINE, ms.CALL_LINE, MUTED),
+                          (ms.CALL_LINE, 1, POSITIVE)):
+            col = QColor(c)
+            col.setAlpha(70)
+            p.fillRect(QRectF(x(lo), top, x(hi) - x(lo), h), col)
+        p.setPen(self.palette().text().color())
+        f = p.font()
+        f.setPointSizeF(f.pointSizeF() * 0.85)
+        p.setFont(f)
+        p.drawText(QRectF(1, top + h + 1, 120, 16), int(Qt.AlignmentFlag.AlignLeft), "Slow")
+        p.drawText(QRectF(x(0) - 60, top + h + 1, 120, 16), int(Qt.AlignmentFlag.AlignHCenter), "Balanced")
+        p.drawText(QRectF(w - 119, top + h + 1, 120, 16), int(Qt.AlignmentFlag.AlignRight), "Growth")
+        if self.score is not None:
+            cx = x(max(-1.0, min(1.0, self.score)))
+            p.setPen(QPen(self.palette().text().color(), 3))
+            p.drawLine(QPointF(cx, top - 4), QPointF(cx, top + h + 4))
+
+
+class SignalsView(QWidget):
+    """Market Data → Signals: the overall call, each area's, and every signal with its reading and its rule."""
+
+    COLS = ["Signal", "Indicator", "Area", "Reading", "As of", "The rule"]
+
+    def __init__(self):
+        super().__init__()
+        lay = QVBoxLayout(self)
+        card = QFrame()
+        card.setFrameShape(QFrame.Shape.StyledPanel)
+        cl = QHBoxLayout(card)
+        left = QVBoxLayout()
+        cap = QLabel("Overall, the signals point to")
+        cap.setStyleSheet(f"color: {MUTED.name()}")
+        left.addWidget(cap)
+        self.verdict = QLabel("—")
+        vf = QFont(self.verdict.font())
+        vf.setPointSizeF(vf.pointSizeF() * 2.2)
+        vf.setBold(True)
+        self.verdict.setFont(vf)
+        left.addWidget(self.verdict)
+        self.counts = QLabel()
+        self.counts.setTextFormat(Qt.TextFormat.RichText)
+        left.addWidget(self.counts)
+        cl.addLayout(left, 1)
+        right = QVBoxLayout()
+        self.bar = ScoreBar()
+        right.addWidget(self.bar)
+        self.areas = QLabel()
+        self.areas.setTextFormat(Qt.TextFormat.RichText)
+        self.areas.setWordWrap(True)
+        right.addWidget(self.areas)
+        cl.addLayout(right, 2)
+        lay.addWidget(card)
+        self.table = QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setWordWrap(True)
+        head = self.table.horizontalHeader()
+        head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        head.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(self.table, 1)
+        note = QLabel("Each signal is a rule of thumb, worked out here from the figures on the dashboard — nothing "
+                      "is sent anywhere. Housing, rents and interest rates count double, the economy one and a half, "
+                      "markets once; a signal without enough data isn't counted. A guide to reading the market, not "
+                      "advice.")
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+
+    def fill(self, c: ms.Call) -> None:
+        self.verdict.setText(signal_text(c.direction, c.word))
+        self.verdict.setStyleSheet(f"color: {signal_colour(c.direction).name()}")
+        g, n, sl = c.counts()
+        none = sum(1 for x in c.signals if x.signal is None)
+        self.counts.setText(f"<b style='color:{POSITIVE.name()}'>{g} growth</b> · {n} neutral · "
+                            f"<b style='color:{NEGATIVE.name()}'>{sl} slowing</b>"
+                            + (f" <span style='color:{MUTED.name()}'>· {none} without enough data</span>" if none
+                               else ""))
+        self.bar.set_score(c.score)
+        parts = []
+        for area, gc in ms.by_group(c.signals).items():
+            if gc.score is None:
+                continue
+            parts.append(f"{area}: <b style='color:{signal_colour(gc.direction).name()}'>"
+                         f"{ARROW[gc.direction]} {gc.word.replace(' market', '')}</b>")
+        self.areas.setText(" &nbsp;·&nbsp; ".join(parts))
+        t = self.table
+        t.setRowCount(len(c.signals))
+        for r, x in enumerate(c.signals):
+            sig = QTableWidgetItem(signal_text(x.signal, x.word))
+            sig.setForeground(signal_colour(x.signal))
+            f = sig.font()
+            f.setBold(x.signal is not None)
+            sig.setFont(f)
+            t.setItem(r, 0, sig)
+            for col, v in enumerate((x.name, x.group, x.reading, x.period, x.why), start=1):
+                it = QTableWidgetItem(v)
+                if x.signal is None:
+                    it.setForeground(MUTED)
+                t.setItem(r, col, it)
+        t.resizeRowsToContents()
+
+
 # ---- one figure ----
 
 class Tile(QFrame):
@@ -119,7 +263,12 @@ class Tile(QFrame):
         tf.setBold(True)
         t.setFont(tf)
         t.setWordWrap(True)
-        lay.addWidget(t)
+        row = QHBoxLayout()
+        row.addWidget(t, 1)
+        self.badge = QLabel()                       # this figure's signal: growth / neutral / slowing
+        self.badge.hide()
+        row.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addLayout(row)
         self.value = QLabel("—")
         vf = QFont(self.value.font())
         vf.setPointSizeF(vf.pointSizeF() * 1.9)
@@ -143,6 +292,15 @@ class Tile(QFrame):
             self.enter = QPushButton("Enter a Month…")
             self.enter.clicked.connect(lambda *_: on_enter())
             lay.addWidget(self.enter, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def set_signal(self, sig: ms.Signal | None) -> None:
+        if sig is None or sig.signal is None:
+            self.badge.hide()
+            return
+        self.badge.setText(signal_text(sig.signal, sig.word))
+        self.badge.setStyleSheet(badge_style(sig.signal))
+        self.badge.setToolTip(f"{sig.name}: {sig.reading}\n{sig.why}")
+        self.badge.show()
 
     def _change_html(self, label: str, ch: float | None) -> str:
         s = self.series
@@ -245,6 +403,13 @@ class MarketDataPage(QWidget):
         self.last = QLabel()
         self.last.setStyleSheet(f"color: {MUTED.name()}")
         bar.addWidget(self.last)
+        bar.addSpacing(16)
+        self.verdict_btn = QPushButton()              # the overall call; opens the signals
+        self.verdict_btn.setFlat(True)
+        self.verdict_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.verdict_btn.setToolTip("What the signals point to — click for each signal and its rule")
+        self.verdict_btn.clicked.connect(lambda *_: self.tabs.setCurrentWidget(self.signals_view))
+        bar.addWidget(self.verdict_btn)
         bar.addStretch(1)
         bar.addWidget(QLabel("Update automatically:"))
         self.freq = QComboBox()
@@ -312,8 +477,11 @@ class MarketDataPage(QWidget):
         inner = QWidget()
         il = QVBoxLayout(inner)
         self.tiles: dict[str, Tile] = {}
+        self.group_heads: dict[str, QLabel] = {}
         for group in md.GROUPS:
             h = QLabel(group)
+            h.setTextFormat(Qt.TextFormat.RichText)
+            self.group_heads[group] = h
             hf = h.font()
             hf.setPointSizeF(hf.pointSizeF() * 1.2)
             hf.setBold(True)
@@ -334,6 +502,8 @@ class MarketDataPage(QWidget):
         il.addStretch(1)
         scroll.setWidget(inner)
         self.tabs.addTab(scroll, "Dashboard")
+        self.signals_view = SignalsView()
+        self.tabs.addTab(self.signals_view, "Signals")
         # the figures
         data = QWidget()
         dl = QVBoxLayout(data)
@@ -392,7 +562,24 @@ class MarketDataPage(QWidget):
                             + (" &nbsp;" + tile._change_html("vs 1 yr", ago) if ago is not None else ""))
         last = md.last_update(self.pf)
         self.last.setText(f"Updated {last:%b %d, %Y %H:%M}" if last else "Not updated yet")
+        self.fill_signals()
         self.fill_data()
+
+    def fill_signals(self) -> None:
+        c = self.call = ms.call(self.pf)
+        self.signals_view.fill(c)
+        g, n, sl = c.counts()
+        self.verdict_btn.setText(f"Signals: {signal_text(c.direction, c.word)}" + (
+            f"  ({g} growth · {n} neutral · {sl} slowing)" if c.score is not None else ""))
+        self.verdict_btn.setStyleSheet(f"color: {signal_colour(c.direction).name()}; font-weight: bold")
+        by_key = {x.key: x for x in c.signals if x.key}
+        for key, tile in self.tiles.items():
+            tile.set_signal(by_key.get(key))
+        for area, gc in ms.by_group(c.signals).items():
+            h = self.group_heads[area]
+            h.setText(area + ("" if gc.score is None else
+                              f" &nbsp;<span style='color:{signal_colour(gc.direction).name()}; font-size:small'>"
+                              f"{ARROW[gc.direction]} {gc.word.replace(' market', '')}</span>"))
 
     def fill_data(self) -> None:
         key = self.pick.currentData()
