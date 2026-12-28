@@ -165,9 +165,9 @@ class Portfolio:
         from . import history
 
         try:
-            from . import budget, capex, deal_costs, deals, operations, turnover
+            from . import budget, capex, deal_costs, deals, operations, planning, turnover
 
-            for mod in (capex, deal_costs, budget, turnover, operations, deals):
+            for mod in (capex, deal_costs, budget, turnover, operations, deals, planning):
                 mod.ready(self)
             history.install(self.conn, "portfolio")
         except sqlite3.DatabaseError:

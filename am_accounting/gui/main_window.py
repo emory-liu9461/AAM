@@ -302,6 +302,8 @@ class MainWindow(QMainWindow):
         self._action(books_menu, "Automatic &PDF → Excel…", self.pdf_watch_settings)
         books_menu.addSeparator()
         self._action(books_menu, "&GST/HST Return…", self.hst_return, "Ctrl+Shift+H")
+        self._action(books_menu, "&Month-End Close…", self.month_close)
+        self._action(books_menu, "Recurring &Entries…", self.recurring_entries)
 
         appearance = view_menu.addMenu("&Appearance")
         from PySide6.QtGui import QActionGroup
@@ -740,6 +742,18 @@ class MainWindow(QMainWindow):
         from .year_end_dialog import YearEndDialog
 
         YearEndDialog(self.books, self).exec()
+
+    def month_close(self) -> None:
+        from .close_dialog import MonthCloseDialog
+
+        MonthCloseDialog(self.books, self).exec()
+        self.on_data_changed()
+
+    def recurring_entries(self) -> None:
+        from .close_dialog import RecurringDialog
+
+        RecurringDialog(self.books, self).exec()
+        self.on_data_changed()
 
     def hst_return(self) -> None:
         from .hst_dialog import HstDialog

@@ -823,6 +823,16 @@ class PersonalFinancePage(QWidget):
         self.tabs.insertTab(2, self.investments, "Investments")
         self.banks.on_change = self.net_worth.refresh
         self.investments.on_change = self.net_worth.refresh
+        from .personal_planning_page import BillsTab, GoalsTab, TaxTab
+
+        self.taxes = TaxTab(pf)
+        self.goals = GoalsTab(pf)
+        self.bills = BillsTab(pf)
+        self.tabs.addTab(self.taxes, "Taxes")
+        self.tabs.addTab(self.goals, "Goals")
+        self.tabs.addTab(self.bills, "Bills && Renewals")
+        self.bills.on_change = self._bills_title
+        self._bills_title()
         self.tabs.currentChanged.connect(lambda *_: self._shown())
         lay.addWidget(self.tabs)
 
@@ -836,8 +846,13 @@ class PersonalFinancePage(QWidget):
         else:
             w.fill()
 
+    def _bills_title(self) -> None:
+        n = getattr(self.bills, "due_count", 0)
+        self.tabs.setTabText(self.tabs.indexOf(self.bills), "Bills && Renewals" + (f" ({n} due)" if n else ""))
+
     def refresh(self) -> None:
         self._shown()
+        self._bills_title()
 
     def settings(self, *, run=None, first: bool = False):
         """Personal Settings (your name and folders). ``first``: opened by itself the first time (doesn't wait)."""

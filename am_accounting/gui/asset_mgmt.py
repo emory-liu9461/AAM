@@ -2348,6 +2348,13 @@ class AssetManagementView(QWidget):
                                    "sources daily or weekly")
         self.market_btn.clicked.connect(lambda *_: self.show_market())
         bar.addWidget(self.market_btn)
+        self.planning_btn = QPushButton("Planning")
+        self.planning_btn.setCheckable(True)
+        self.planning_btn.setObjectName("primary")
+        self.planning_btn.setToolTip("Debt renewals at today's rates, values at the market cap rate, lease expiries "
+                                     "and the capital plan")
+        self.planning_btn.clicked.connect(lambda *_: self.show_planning())
+        bar.addWidget(self.planning_btn)
         self.company_btn = QPushButton("Company Pages")
         self.company_btn.setCheckable(True)
         self.company_btn.setObjectName("primary")
@@ -2901,6 +2908,20 @@ class AssetManagementView(QWidget):
         self.tabs.setCurrentWidget(page)
         self._top_buttons()
 
+    def show_planning(self) -> None:
+        """Planning (beside Market Data): debt and renewals, valuation, lease expiries, capital plan."""
+        if getattr(self, "planning_page", None) is None:
+            from .planning_page import PlanningPage
+
+            self.planning_page = PlanningPage(
+                self.pf, performances=lambda: self.summary.performances if self.summary else [])
+            i = self.tabs.addTab(self.planning_page, "Planning")
+            self.tabs.setTabVisible(i, False)          # opened with its button at the top
+        else:
+            self.planning_page.refresh()
+        self.tabs.setCurrentWidget(self.planning_page)
+        self._top_buttons()
+
     def show_contacts(self) -> None:
         """Contacts (beside Personal Finance): everyone you work with (see directory.py)."""
         if getattr(self, "contacts_page", None) is None:
@@ -2994,9 +3015,12 @@ class AssetManagementView(QWidget):
         worth = page is not None and page is getattr(self, "personal_page", None)
         people = page is not None and page is getattr(self, "contacts_page", None)
         market = page is not None and page is getattr(self, "market_page", None)
-        other = portfolio or deals or worth or people or market
+        planning = page is not None and page is getattr(self, "planning_page", None)
+        other = portfolio or deals or worth or people or market or planning
         if hasattr(self, "market_btn"):
             self.market_btn.setChecked(market)
+        if hasattr(self, "planning_btn"):
+            self.planning_btn.setChecked(planning)
         if hasattr(self, "contacts_btn"):
             self.contacts_btn.setChecked(people)
         self.summary_btn.setChecked(portfolio)

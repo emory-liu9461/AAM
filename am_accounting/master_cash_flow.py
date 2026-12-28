@@ -356,6 +356,16 @@ def planned_flows(pf, months: list[tuple[int, int]], today: date) -> list[DealFl
         row = DealFlow(it.item, it.company or "—", [0] * len(months), f"{it.date}{' — ' + it.note if it.note else ''}")
         row.by_month[i] = it.amount
         out.append(row)
+    from . import planning
+
+    last = months[-1] if months else (today.year, today.month)
+    for it in planning.capital_coming(pf, date(last[0], last[1], 28)):
+        i = _slot(months, max(it.due + "-01", today.isoformat()))
+        if i is None:
+            continue
+        row = DealFlow(f"{it.component} (capital plan)", it.company or "—", [0] * len(months), it.due)
+        row.by_month[i] = -it.cost_cents
+        out.append(row)
     return out
 
 

@@ -172,6 +172,7 @@ class Summary:
     budget_month: int | None = None
     income_mtd: int | None = None
     business_mtd: int | None = None
+    bills_due: list[tuple[str, str, int]] = field(default_factory=list)   # (what, when, amount) — Bills & Renewals
 
     @property
     def total_cash(self) -> int:
@@ -218,6 +219,13 @@ def build(companies: list[tuple[str, str]], portfolio_path: str | Path | None, s
             out.budget_month = bud.budget_total(pfi.EXPENSE)
             out.income_mtd = bud.total(pfi.INCOME, today.month)
             out.business_mtd = pfi.business_income(pf, today.year).by_month().get(today.month, 0)
+            try:
+                from . import personal_planning as pp
+
+                out.bills_due = [(u.bill.name, ("overdue since " if u.overdue else "") + u.when.isoformat(),
+                                  u.bill.amount) for u in pp.reminders(pf, today)]
+            except Exception:  # noqa: BLE001
+                pass
     finally:
         if pf is not None:
             pf.close()
@@ -294,6 +302,10 @@ def html(sm: Summary) -> str:
             rows.append(("From your businesses this month", fmt_money(sm.business_mtd or 0)))
         out += [f"<tr><td style='{td}'>{a}</td><td style='{num}'><b>{b}</b></td></tr>" for a, b in rows]
         out.append("</table>")
+        if sm.bills_due:
+            out.append("<div style='margin-top:8px'>Bills and renewals due:</div><ul style='margin:4px 0'>"
+                       + "".join(f"<li><b>{esc(n)}</b> — {esc(w)}" + (f", {fmt_money(a)}" if a else "") + "</li>"
+                                 for n, w, a in sm.bills_due) + "</ul>")
     out.append("<p style='color:#888;font-size:12px;margin-top:22px'>Sent by Aedalus Nexus from your computer. Change "
                "or turn it off in Summary → Morning Email Summary.</p></div>")
     return "".join(out)
@@ -307,6 +319,9 @@ def text(sm: Summary) -> str:
         lines += ["", "Needs attention:"] + [f"- {n}: {t}" for n, t in sm.attention[:15]]
     if sm.net_worth is not None:
         lines += ["", f"Net worth: {fmt_money(sm.net_worth)}"]
+    if sm.bills_due:
+        lines += ["", "Bills and renewals due:"] + [f"- {n}: {w}" + (f", {fmt_money(a)}" if a else "")
+                                                     for n, w, a in sm.bills_due]
     return "\n".join(lines)
 
 

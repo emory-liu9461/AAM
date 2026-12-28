@@ -5,6 +5,7 @@ item, company, amount, date — from everywhere it's known:
 * **Loans** — each payment (on the day of the month its schedule starts on) and a loan coming due (its balance).
 * **Planned distributions** — from each company's Distributions tab (out of the company).
 * **Bills and invoices** — still open in each company's books, on their due dates (overdue ones now).
+* **The capital plan** — replacements due (Planning → Capital Plan; overdue ones now).
 * **Items you add** — a construction draw, a short-term note, a tax instalment … (kept in the portfolio file, and
   counted on the Master Cash Flow too).
 
@@ -197,6 +198,17 @@ def _distribution_items(pf, today: date, end: date) -> list[Item]:
     return out
 
 
+def _capital_items(pf, today: date, end: date) -> list[Item]:
+    """Planned replacements on the capital plan (Planning → Capital Plan); overdue ones are due now."""
+    from . import planning
+
+    out = []
+    for it in planning.capital_coming(pf, end):
+        d = max(it.due + "-01", today.isoformat())
+        out.append(Item(d, f"{it.component} (capital plan)", it.company, -it.cost_cents, "Capital plan", it.note))
+    return out
+
+
 def coming_up(pf, today: date | None = None, months: int = 3) -> list[Item]:
     """Everything in the next ``months`` (this month's rest included), soonest first."""
     today = today or date.today()
@@ -209,6 +221,7 @@ def coming_up(pf, today: date | None = None, months: int = 3) -> list[Item]:
     out += _deal_items(pf, today, end)
     out += _distribution_items(pf, today, end)
     out += [x for x in added(pf) if today.isoformat() <= x.date <= end.isoformat()]
+    out += _capital_items(pf, today, end)
     out.sort(key=lambda x: (x.date, x.amount))
     return out
 

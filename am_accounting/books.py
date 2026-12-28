@@ -279,6 +279,12 @@ class Books:
             history.install(conn, "books")
         except sqlite3.DatabaseError:
             pass       # a read-only file: no history written
+        from . import month_close
+
+        try:          # the month-end lock and checklist (see month_close.py)
+            month_close.install(conn)
+        except sqlite3.DatabaseError:
+            pass
         if path != ":memory:":
             conn.commit()
             _READY[path] = file_cache.state(path)

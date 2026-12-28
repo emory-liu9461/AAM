@@ -175,7 +175,8 @@ def test_button_beside_portfolio_summary(app, tmp_path):
     assert v.tabs.currentWidget() is v.personal_page and v.net_worth_btn.isChecked()
     assert v.personal_page.tabs.currentWidget() is v.net_worth_page
     assert [v.personal_page.tabs.tabText(i) for i in range(v.personal_page.tabs.count())] == [
-        "Net Worth", "Bank Accounts", "Investments", "Budget", "Income from Businesses"]      # no Shareholder Loans
+        "Net Worth", "Bank Accounts", "Investments", "Budget", "Income from Businesses", "Taxes", "Goals",
+        "Bills && Renewals"]                                                                  # no Shareholder Loans
     assert not v.summary_btn.isChecked() and not v.company_btn.isChecked()
     assert not v.tabs.tabBar().isVisibleTo(v) and not v.portfolio_bar.isVisibleTo(v)
     assert v._company_shown() is None
