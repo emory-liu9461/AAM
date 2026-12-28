@@ -203,11 +203,16 @@ def signals_of(d: Data) -> list[Signal]:
     sales, listings = d.latest("trreb_sales"), d.latest("trreb_listings")
     ratio = sales.value / listings.value * 100 if sales.value and listings.value and \
         sales.period == listings.period else None
-    add("GTA sales-to-new-listings ratio", SUPPORT, 2, _band(ratio, 60, 40),
+    name, key, per = "GTA sales-to-new-listings ratio", "trreb_listings", sales.period
+    if ratio is None:                                  # no TRREB month: the HouseSigma regions together
+        r, m = regions_ratio(d)
+        if r is not None:
+            ratio, per, name, key = r, m, name + " (HouseSigma regions)", ""
+    add(name, SUPPORT, 2, _band(ratio, 60, 40),
         "—" if ratio is None else f"{ratio:.0f}% (" + ("a seller's" if ratio >= 60 else "a buyer's" if ratio <= 40
                                                        else "a balanced") + " market)",
         "Above 60% (a seller's market, prices tend to follow): rising; below 40% (a buyer's market): softening",
-        sales.period, "trreb_listings")
+        per, key)
     v, per = yoy(d, "rent_1br")
     add("Toronto asking rents", SUPPORT, 1, _band(v, 3, -2), f"{_pct(v)} on a year before (1 bedroom)",
         "Rents up more than 3% a year (income supports values): rising; down more than 2%: softening", per, "rent_1br")
@@ -238,12 +243,36 @@ def signals_of(d: Data) -> list[Signal]:
         add(name, BENCHMARK, 0, _band(v, OUTCOME_LINE, -OUTCOME_LINE),
             "—" if lt.value is None else f"{md.fmt_value(md.BY_KEY[key], lt.value)} · {_pct(v)} on a year before",
             "What prices did — the benchmark the signals try to call, not counted", per, key)
+    for region, rname in md.REGION_NAMES:              # HouseSigma's median sold price, region by region
+        key = md.region_key(region, "median")
+        v, per = yoy(d, key)
+        lt = d.latest(key)
+        if lt.value is not None:
+            add(f"{rname} median price", BENCHMARK, 0, _band(v, OUTCOME_LINE, -OUTCOME_LINE),
+                f"{md.fmt_value(md.BY_KEY[key], lt.value)} · {_pct(v)} on a year before",
+                "What prices did in the region (HouseSigma) — not counted", per, key)
     v = d.latest("cap_multires")
     ch = v.change(v.year_ago)
     add("Multi-res cap rates", BENCHMARK, 0, _band(ch, -0.25, 0.25, higher_is_growth=False),
         f"{_bps(ch)} on a year before", "Compressing: values rising; expanding: values falling — not counted",
         v.period)
     return out
+
+
+def regions_ratio(d: Data) -> tuple[float | None, str]:
+    """Sales over new listings across the HouseSigma regions, in the latest month that has both for any region."""
+    months: dict[str, list[float]] = {}
+    for region, _ in md.REGION_NAMES:
+        sales = {p.period: p.value for p in d.points(md.region_key(region, "sales"))}
+        for p in d.points(md.region_key(region, "listings")):
+            if p.value and sales.get(p.period):
+                months.setdefault(p.period, [0.0, 0.0])
+                months[p.period][0] += sales[p.period]
+                months[p.period][1] += p.value
+    if not months:
+        return None, ""
+    m = max(months)
+    return months[m][0] / months[m][1] * 100, m
 
 
 def score_of(sigs: list[Signal]) -> float | None:

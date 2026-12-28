@@ -236,3 +236,67 @@ def test_cap_rates_on_the_page(app, tmp_path, monkeypatch):
     assert empty.portfolio_cap.value.text() == "—"
     page.close()
     empty.close()
+
+
+def test_housesigma_regions_entered_imported_and_read(tmp_path):
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    k = md.region_key("peel", "median")
+    assert md.BY_KEY[k].manual and md.BY_KEY[k].group == md.REGIONS
+    assert len(md.REGION_KEYS) == 30
+    md.enter_month(pf, "2025-10", {k: 1_000_000, md.region_key("peel", "ratio"): 97.5})
+    assert md.points(pf, k)[0].value == 1_000_000
+    with pytest.raises(ValueError):
+        md.enter_month(pf, "2025-10", {md.region_key("peel", "ratio"): 975})
+    assert md.fmt_value(md.BY_KEY[md.region_key("york", "dom")], 21) == "21 days"
+    csv = tmp_path / "hs.csv"
+    rows = ["Month,Region,Median Price,Average Price,Sales,New Listings,Days on Market,Sold-to-Ask %"]
+    for region, sales, lis in (("Toronto", 2000, 5000), ("Peel Region", 800, 2000), ("York", 700, 1500),
+                               ("Durham", 500, 1000), ("Halton", 300, 500)):
+        rows.append(f"Oct 2026,{region},\"$1,050,000\",1100000,{sales},{lis},24,98.5%")
+    rows.append("2026-10,Peel,,,,,,")                                   # a blank row is skipped
+    csv.write_text("\n".join(rows) + "\n")
+    assert md.import_csv(pf, csv) == 5
+    lt = md.latest(pf, k)
+    assert lt.period == "2026-10" and lt.value == 1_050_000 and lt.year_ago == 1_000_000
+    assert md.latest(pf, md.region_key("halton", "dom")).value == 24
+    assert md.latest(pf, md.region_key("durham", "ratio")).value == 98.5
+    assert md.latest(pf, md.region_key("toronto", "average")).value == 1_100_000
+    bad = tmp_path / "bad.csv"
+    bad.write_text("Month,Region,Median\n2026-10,Ottawa,500000\n")
+    with pytest.raises(ValueError, match="GTA region"):
+        md.import_csv(pf, bad)
+    # the signals: each region's median is a benchmark (not counted); sales over listings stands in for TRREB's
+    c = ms.call(pf)
+    peel = next(s for s in c.benchmark if s.name == "Peel median price")
+    assert peel.signal == ms.GROWTH and not peel.counted and "+5.0%" in peel.reading
+    ratio = next(s for s in c.signals if "sales-to-new-listings" in s.name)
+    assert "HouseSigma" in ratio.name and ratio.reading.startswith("43%")
+    md.enter_month(pf, "2026-10", {"trreb_sales": 6000, "trreb_listings": 9000})
+    ratio = next(s for s in ms.call(pf).signals if "sales-to-new-listings" in s.name)
+    assert "HouseSigma" not in ratio.name and ratio.reading.startswith("67%")
+
+
+def test_housesigma_on_the_page(app, tmp_path):
+    from am_accounting.gui import market_data_page as mdp
+
+    pf = pfm.Portfolio(tmp_path / "p.ampf")
+    md.enter_month(pf, "2025-11", {md.region_key("york", "median"): 1_200_000})
+    md.enter_month(pf, "2026-11", {md.region_key("york", "median"): 1_140_000,
+                                   md.region_key("york", "sales"): 600, md.region_key("york", "listings"): 2000,
+                                   md.region_key("york", "dom"): 30})
+    page = mdp.MarketDataPage(pf)
+    t = page.regions.table
+    york = [n for _, n in md.REGION_NAMES].index("York")
+    assert t.item(york, 0).text() == "York" and t.item(york, 1).text() == "Nov 2026"
+    assert t.item(york, 2).text() == "$1,140,000" and t.item(york, 3).text() == "−5.0%"
+    assert t.item(york, 7).text() == "30%" and t.item(york, 8).text() == "30 days"
+    assert t.item(0, 1).text() == "Not entered yet" and t.item(0, 2).text() == "—"
+    assert "York" in [n for n, _ in page.regions.chart.lines]
+    assert md.REGIONS in page.group_heads and not any(k.startswith("hs_") for k in page.tiles)
+    dlg = mdp.HouseSigmaDialog(pf, page)
+    dlg.month.setDate(mdp.QDate(2026, 11, 1))
+    assert dlg.boxes[md.region_key("york", "median")].value() == 1_140_000
+    dlg.boxes[md.region_key("durham", "ratio")].setValue(99.2)
+    dlg.save()
+    assert md.latest(pf, md.region_key("durham", "ratio")).value == 99.2
+    page.close()

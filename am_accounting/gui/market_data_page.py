@@ -506,6 +506,228 @@ class Tile(QFrame):
         self.chart.set_points(md.points(pf, s.key)[-{"M": 60, "Q": 20, "Y": 10}[s.freq]:])
 
 
+# ---- HouseSigma, by GTA region ----
+
+REGION_COLOURS = ["#2a6fdb", "#d9822b", "#2e9e5b", "#9b4dca", "#c23b3b"]
+
+
+class RegionChart(QWidget):
+    """The median sold price of each region over time, one line each."""
+
+    def __init__(self):
+        super().__init__()
+        self.lines: list[tuple[str, list[md.Point]]] = []
+        self.setMinimumHeight(190)
+
+    def set_lines(self, lines: list[tuple[str, list[md.Point]]]) -> None:
+        self.lines = [(n, pts) for n, pts in lines if pts]
+        self.update()
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        text, mid = self.palette().text().color(), self.palette().mid().color()
+        months = sorted({x.period for _, pts in self.lines for x in pts})
+        if len(months) < 2:
+            p.setPen(self.palette().placeholderText().color())
+            p.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter),
+                       "Median sold price by region — enter two months or more to see the trend")
+            return
+        series = md.BY_KEY[md.region_key("toronto", "median")]
+        vals = [x.value for _, pts in self.lines for x in pts]
+        hi, lo = max(vals), min(vals)
+        pad = (hi - lo) * 0.1 or hi * 0.05 or 1
+        hi, lo = hi + pad, max(lo - pad, 0)
+        f = p.font()
+        f.setPointSizeF(f.pointSizeF() * 0.85)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        left = fm.horizontalAdvance(md.fmt_value(series, hi)) + 8
+        top, right = fm.height() + 10, self.width() - 6
+        bottom = self.height() - fm.height() - 6
+        idx = {m: k for k, m in enumerate(months)}
+
+        def y(v):
+            return bottom - (bottom - top) * (v - lo) / (hi - lo)
+
+        def x(m):
+            return left + (right - left) * idx[m] / (len(months) - 1)
+
+        for g in range(3):
+            v = lo + (hi - lo) * g / 2
+            p.setPen(QPen(mid, 1, Qt.PenStyle.DotLine))
+            p.drawLine(QPointF(left, y(v)), QPointF(right, y(v)))
+            p.setPen(text)
+            p.drawText(QRectF(0, y(v) - 8, left - 4, 16),
+                       int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), md.fmt_value(series, v))
+        p.drawText(QRectF(left, bottom + 3, 120, fm.height()), int(Qt.AlignmentFlag.AlignLeft),
+                   md.period_label(months[0]))
+        p.drawText(QRectF(right - 120, bottom + 3, 120, fm.height()), int(Qt.AlignmentFlag.AlignRight),
+                   md.period_label(months[-1]))
+        lx = left
+        names = [n for _, n in md.REGION_NAMES]
+        for name, pts in self.lines:
+            c = QColor(REGION_COLOURS[names.index(name) % len(REGION_COLOURS)])
+            p.setPen(QPen(c, 2))
+            for a, b in zip(pts, pts[1:]):
+                p.drawLine(QPointF(x(a.period), y(a.value)), QPointF(x(b.period), y(b.value)))
+            if len(pts) == 1:
+                p.setBrush(c)
+                p.drawEllipse(QPointF(x(pts[0].period), y(pts[0].value)), 3, 3)
+            p.drawLine(QPointF(lx, fm.height() / 2 + 3), QPointF(lx + 16, fm.height() / 2 + 3))
+            p.setPen(text)
+            p.drawText(QPointF(lx + 20, fm.ascent() + 2), name)
+            lx += 28 + fm.horizontalAdvance(name)
+
+
+class RegionsPanel(QFrame):
+    """HouseSigma's figures for each GTA region in its latest month, and the median price of each over time."""
+
+    COLS = ["Region", "Month", "Median sold price", "vs a year ago", "Average sold price", "Sales", "New listings",
+            "Sales-to-listings", "Days on market", "Sold-to-ask"]
+
+    def __init__(self, on_enter=None):
+        super().__init__()
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setObjectName("marketTile")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        self.table = QTableWidget(len(md.REGION_NAMES), len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        lay.addWidget(self.table)
+        self.chart = RegionChart()
+        lay.addWidget(self.chart)
+        foot = QHBoxLayout()
+        note = QLabel("HouseSigma — all home types, from its Market Trends page for each region. Entered by hand: "
+                      "HouseSigma has no data feed. Hover a figure for its changes.")
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color: {MUTED.name()}; font-size: 8pt")
+        foot.addWidget(note, 1)
+        self.enter = QPushButton("Enter a Month…")
+        if on_enter is not None:
+            self.enter.clicked.connect(lambda *_: on_enter())
+        foot.addWidget(self.enter)
+        lay.addLayout(foot)
+
+    def _cell(self, r: int, c: int, text: str, tip: str = "", colour: QColor | None = None) -> None:
+        it = QTableWidgetItem(text)
+        if c:
+            it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if tip:
+            it.setToolTip(tip)
+        if colour is not None:
+            it.setForeground(colour)
+        self.table.setItem(r, c, it)
+
+    def fill(self, pf) -> None:
+        lines = []
+        for r, (region, name) in enumerate(md.REGION_NAMES):
+            latest = {m: md.latest(pf, md.region_key(region, m)) for m, *_ in md.REGION_METRICS}
+            month = max((lt.period for lt in latest.values() if lt.value is not None), default="")
+            self._cell(r, 0, name)
+            self._cell(r, 1, md.period_label(month) if month else "Not entered yet")
+            cols = {"median": 2, "average": 4, "sales": 5, "listings": 6, "dom": 8, "ratio": 9}
+            for m, c in cols.items():
+                lt = latest[m]
+                s = lt.series
+                if lt.value is None or lt.period != month:      # only the latest month's figures, side by side
+                    self._cell(r, c, "—")
+                    continue
+                tip = (f"{s.label}, {md.period_label(lt.period)}\nvs last month: {md.fmt_change(s, lt.change(lt.previous))}"
+                       f"\nvs a year ago: {md.fmt_change(s, lt.change(lt.year_ago))}")
+                self._cell(r, c, md.fmt_value(s, lt.value), tip)
+            med = latest["median"]
+            ago = med.change(med.year_ago) if med.period == month else None
+            colour = None if ago is None or abs(ago) < 0.05 else (POSITIVE if ago > 0 else NEGATIVE)
+            self._cell(r, 3, md.fmt_change(med.series, ago) if ago is not None else "—", colour=colour)
+            sales, lis = latest["sales"], latest["listings"]
+            ok = sales.value and lis.value and sales.period == lis.period == month
+            ratio = sales.value / lis.value * 100 if ok else None
+            self._cell(r, 7, "—" if ratio is None else f"{ratio:.0f}%",
+                       "" if ratio is None else "Above 60%: a seller's market; below 40%: a buyer's market")
+            lines.append((name, md.points(pf, md.region_key(region, "median"))[-60:]))
+        self.chart.set_lines(lines)
+        h = self.table.horizontalHeader().height() + sum(self.table.rowHeight(i) for i in range(self.table.rowCount()))
+        self.table.setFixedHeight(h + 2 * self.table.frameWidth())
+
+
+class HouseSigmaDialog(QDialog):
+    """A month of HouseSigma's figures, for each GTA region."""
+
+    def __init__(self, pf, parent=None):
+        super().__init__(parent)
+        self.pf = pf
+        self.setWindowTitle("Enter HouseSigma Figures for a Month")
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Month"))
+        self.month = QDateEdit(QDate.currentDate().addMonths(-1))
+        self.month.setDisplayFormat("MMMM yyyy")
+        self.month.dateChanged.connect(lambda *_: self._load())
+        top.addWidget(self.month)
+        top.addStretch(1)
+        lay.addLayout(top)
+        grid = QGridLayout()
+        for c, (_, label, *_r) in enumerate(md.REGION_METRICS):
+            h = QLabel(label)
+            h.setStyleSheet("font-weight: bold")
+            grid.addWidget(h, 0, c + 1)
+        self.boxes: dict[str, QDoubleSpinBox] = {}
+        for r, (region, name) in enumerate(md.REGION_NAMES):
+            grid.addWidget(QLabel(name), r + 1, 0)
+            for c, (m, _label, unit, _g, _d) in enumerate(md.REGION_METRICS):
+                b = QDoubleSpinBox()
+                b.setSpecialValueText("—")
+                b.setGroupSeparatorShown(True)
+                if unit == "%":
+                    b.setRange(0, 199.9)
+                    b.setDecimals(1)
+                    b.setSuffix("%")
+                else:
+                    b.setRange(0, 100_000_000)
+                    b.setDecimals(0)
+                    if unit == "$":
+                        b.setPrefix("$")
+                b.setMinimumWidth(110 if unit == "$" else 80)
+                self.boxes[md.region_key(region, m)] = b
+                grid.addWidget(b, r + 1, c + 1)
+        lay.addLayout(grid)
+        link = QLabel(f"<a href='{md.HOUSESIGMA_URL}'>Open HouseSigma</a> (in your browser) — its Market Trends page, "
+                      "for each region, all home types. Leave a figure blank to skip it.")
+        link.setOpenExternalLinks(True)
+        link.setWordWrap(True)
+        lay.addWidget(link)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.save)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self._load()
+
+    def month_key(self) -> str:
+        d = self.month.date()
+        return f"{d.year():04d}-{d.month():02d}"
+
+    def _load(self) -> None:
+        m = self.month_key()
+        for k, b in self.boxes.items():
+            b.setValue(next((p.value for p in md.points(self.pf, k) if p.period == m), 0))
+
+    def save(self) -> None:
+        vals = {k: b.value() or None for k, b in self.boxes.items()}
+        if not any(vals.values()):
+            error(self, "Enter HouseSigma Figures", "Enter at least one figure")
+            return
+        md.enter_month(self.pf, self.month_key(), vals)
+        self.accept()
+
+
 # ---- entering TRREB figures ----
 
 class TrrebDialog(QDialog):
@@ -732,13 +954,19 @@ class MarketDataPage(QWidget):
         enter.setToolTip("TRREB's GTA resale figures aren't a data feed: enter them from its monthly Market Watch")
         enter.clicked.connect(lambda *_: self.enter_trreb())
         bar.addWidget(enter)
+        hs = QPushButton("Enter HouseSigma Month…")
+        hs.setToolTip("HouseSigma's figures for Toronto, Peel, York, Durham and Halton, from its Market Trends page")
+        hs.clicked.connect(lambda *_: self.enter_housesigma())
+        bar.addWidget(hs)
         caps = QPushButton("Enter Cap Rates…")
         caps.setToolTip("GTA cap rates by property type, each quarter, from a cap rate report or your broker")
         caps.clicked.connect(lambda *_: self.enter_caps())
         bar.addWidget(caps)
         imp = QPushButton("Import CSV…")
         imp.setToolTip("TRREB figures (a Month column and any of: Average, Benchmark, Sales, New listings) or cap "
-                       "rates (a Quarter column and any of: Multi-residential, Industrial, Office, Retail)")
+                       "rates (a Quarter column and any of: Multi-residential, Industrial, Office, Retail) or "
+                       "HouseSigma's figures (Month and Region columns and any of: Median, Average, Sales, New "
+                       "listings, Days on market, Sold-to-ask)")
         imp.clicked.connect(lambda *_: self.import_trreb())
         bar.addWidget(imp)
         lay.addLayout(bar)
@@ -800,6 +1028,10 @@ class MarketDataPage(QWidget):
             il.addWidget(h)
             grid = QGridLayout()
             grid.setSpacing(10)
+            if group == md.REGIONS:                    # a table of the regions, not 30 tiles
+                self.regions = RegionsPanel(on_enter=self.enter_housesigma)
+                il.addWidget(self.regions)
+                continue
             members = [s for s in md.SERIES if s.group == group]
             for i, s in enumerate(members):
                 tile = Tile(s, on_enter=self.enter_caps if s.group == md.CAPS else self.enter_trreb)
@@ -844,7 +1076,8 @@ class MarketDataPage(QWidget):
         note = QLabel("Public data only: the Bank of Canada (interest rates, bond yields, the dollar), Statistics "
                       "Canada (housing prices, rents, housing starts, unemployment, inflation, GDP) and FRED, the "
                       "Federal Reserve Bank of St. Louis (oil, stocks, US yields). Nothing about you or your "
-                      "companies is sent. TRREB's GTA resale figures are entered by hand each month.")
+                      "companies is sent. TRREB's GTA resale figures and HouseSigma's figures by region are entered "
+                      "by hand each month.")
         note.setObjectName("hint")
         note.setWordWrap(True)
         dl.addWidget(note)
@@ -868,6 +1101,7 @@ class MarketDataPage(QWidget):
         except Exception:  # noqa: BLE001
             perfs = []
         self.portfolio_cap.fill(self.pf, perfs)
+        self.regions.fill(self.pf)
         for key, (val, sub) in self.heads.items():
             tile = self.tiles[key]
             lt = md.latest(self.pf, key)
@@ -972,6 +1206,10 @@ class MarketDataPage(QWidget):
 
     def enter_trreb(self) -> None:
         if TrrebDialog(self.pf, self).exec():
+            self.refresh()
+
+    def enter_housesigma(self) -> None:
+        if HouseSigmaDialog(self.pf, self).exec():
             self.refresh()
 
     def enter_caps(self) -> None:

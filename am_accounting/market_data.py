@@ -15,6 +15,10 @@ series):
   Treasury yield and the OECD index of Canadian share prices (Statistics Canada stopped publishing its TSX table).
 * **TRREB** — the GTA resale average and benchmark price, sales and new listings. TRREB doesn't offer them as a data
   feed, so they're entered each month from its Market Watch (or imported from a CSV).
+* **HouseSigma** — resale figures by GTA region (Toronto, Peel, York, Durham, Halton): median and average sold
+  price, sales, new listings, days on market and the sold-to-ask ratio. HouseSigma has no data feed (and its terms
+  don't allow copying its site automatically), so they're entered each month from its Market Trends page, or
+  imported from a CSV.
 * **Cap rates** — GTA cap rates by property type (multi-residential, industrial, office, retail). They're published
   quarterly in reports (CBRE, Altus, a broker), not as a data feed, so they're entered each quarter (or imported).
 
@@ -35,11 +39,24 @@ BOC_URL = "https://www.bankofcanada.ca/valet/observations/{ids}/json?start_date=
 STATCAN_URL = "https://www150.statcan.gc.ca/t1/wds/rest/getDataFromCubePidCoordAndLatestNPeriods"
 FRED_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={id}&cosd={start}"
 TRREB_URL = "https://trreb.ca/market-data/market-watch/"
+HOUSESIGMA_URL = "https://housesigma.com/"
 TIMEOUT = 25
 
 HOUSING, RENTS, RATES = "GTA housing prices", "GTA rents", "Interest rates & bond yields"
 CAPS, ECONOMY, MARKETS = "Cap rates", "Economy", "Markets & commodities"
-GROUPS = [HOUSING, RENTS, CAPS, RATES, ECONOMY, MARKETS]
+REGIONS = "GTA regions (HouseSigma)"
+GROUPS = [HOUSING, REGIONS, RENTS, CAPS, RATES, ECONOMY, MARKETS]
+
+# HouseSigma's figures, by region: (key, name) and (metric, label, unit, which way is good, decimals)
+REGION_NAMES = [("toronto", "Toronto"), ("peel", "Peel"), ("york", "York"), ("durham", "Durham"),
+                ("halton", "Halton")]
+REGION_METRICS = [("median", "Median sold price", "$", "up", 2), ("average", "Average sold price", "$", "up", 2),
+                  ("sales", "Sales", "count", "up", 2), ("listings", "New listings", "count", "", 2),
+                  ("dom", "Days on market", "days", "down", 2), ("ratio", "Sold-to-ask", "%", "up", 1)]
+
+
+def region_key(region: str, metric: str) -> str:
+    return f"hs_{region}_{metric}"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS market_points (
@@ -153,6 +170,10 @@ SERIES: list[Series] = [
     Series("usdcad", "US dollar in Canadian dollars", MARKETS, "C$", "M", "Bank of Canada", ("boc", "FXUSDCAD"),
            "Daily exchange rate, the month's latest", good=""),
 ]
+SERIES += [Series(region_key(r, m), f"{name} — {label.lower()}", REGIONS, unit, "M", "HouseSigma",
+                  note="All home types, from HouseSigma's Market Trends", good=good, decimals=dec)
+           for r, name in REGION_NAMES for m, label, unit, good, dec in REGION_METRICS]
+REGION_KEYS = [region_key(r, m) for r, _ in REGION_NAMES for m, *_ in REGION_METRICS]
 BY_KEY = {s.key: s for s in SERIES}
 YEARS_BACK = 6
 
@@ -286,6 +307,8 @@ def fmt_value(s: Series, v: float | None) -> str:
         return f"C${v:,.4f}"
     if s.unit == "count":
         return f"{v:,.0f}"
+    if s.unit == "days":
+        return f"{v:,.0f} days"
     return f"{v:,.1f}"
 
 
@@ -499,7 +522,9 @@ def enter_month(pf, month: str, values: dict[str, float | None]) -> None:
         if not s.manual or s.freq != "M":
             raise ValueError(f"{s.label} isn't entered by the month")
         if v:
-            save_points(pf, k, [Point(month, float(v), month + "-01")], "TRREB (entered)")
+            if s.unit == "%" and not 0 < float(v) < 200:
+                raise ValueError(f"{s.label}: {v} doesn't look like a % (enter it as e.g. 98.5)")
+            save_points(pf, k, [Point(month, float(v), month + "-01")], f"{s.source} (entered)")
 
 
 def enter_quarter(pf, quarter: str, values: dict[str, float | None]) -> None:
@@ -547,14 +572,58 @@ def _number(text: str) -> float | None:
     return float(t) if t else None
 
 
+# HouseSigma's columns (with a Region column); checked in order, so "average" isn't read as the median
+REGION_COLUMNS = [("median", "median"), ("average", "average"), ("avg", "average"), ("days", "dom"),
+                  ("dom", "dom"), ("ratio", "ratio"), ("ask", "ratio"), ("listings", "listings"),
+                  ("sales", "sales"), ("sold", "sales")]
+
+
+def _region(text: str) -> str:
+    t = text.strip().lower()
+    for key, name in REGION_NAMES:
+        if t == key or t.startswith(name.lower()) or t == f"{key} region":
+            return key
+    raise ValueError(f"Not a GTA region: {text!r} (use Toronto, Peel, York, Durham or Halton)")
+
+
+def _import_regions(pf, rows: list[dict], month_col: str, region_col: str) -> int:
+    cols = {c: next((m for name, m in REGION_COLUMNS if name in c.lower()), None)
+            for c in rows[0] if c not in (month_col, region_col)}
+    if not any(cols.values()):
+        raise ValueError("The CSV needs at least one of: Median, Average, Sales, New listings, Days on market, "
+                         "Sold-to-ask")
+    n = 0
+    for r in rows:
+        if not (r.get(month_col) or "").strip() or not (r.get(region_col) or "").strip():
+            continue
+        reg = _region(r[region_col])
+        vals = {}
+        for c, m in cols.items():
+            if m:
+                v = _number((r.get(c) or "").replace("%", ""))
+                if v:
+                    vals[region_key(reg, m)] = v
+        if vals:
+            enter_month(pf, _month(r[month_col]), vals)
+            n += 1
+    return n
+
+
 def import_csv(pf, path: str | Path) -> int:
     """A CSV with a Month (or Quarter) column and any of: Average, Benchmark, Sales, New listings (TRREB, by the
-    month) or Multi-residential, Industrial, Office, Retail (cap rates in %, by the quarter). Returns the rows
-    read."""
+    month) or Multi-residential, Industrial, Office, Retail (cap rates in %, by the quarter). With a Region column
+    too, it's HouseSigma's figures by region: Median, Average, Sales, New listings, Days on market, Sold-to-ask.
+    Returns the rows read."""
     with open(path, newline="", encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
     if not rows:
         return 0
+    region_col = next((c for c in rows[0] if c.lower().strip() in ("region", "area", "city")), None)
+    month_col = next((c for c in rows[0] if c.lower().strip() in ("month", "date", "period")), None)
+    if region_col:
+        if month_col is None:
+            raise ValueError("The CSV needs a Month column beside its Region column")
+        return _import_regions(pf, rows, month_col, region_col)
     cols = {c: next((k for name, k in CSV_COLUMNS.items() if name in c.lower()), None) for c in rows[0]}
     month_col = next((c for c in rows[0] if c.lower().strip() in ("month", "date", "period", "quarter")), None)
     if month_col is None or not any(cols.values()):
